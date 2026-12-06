@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "rustnavigation.h"
 #include "rustlspclient.h"
+#include "rustoutlinecache.h"
+#include "rusttools.h"
 #include "rusteditorsupport.h"
 #include "rustworkspace.h"
 #include "editor.h"
+#include <qsynedit/document.h>
 #include "editormanager.h"
 #include <QTreeWidget>
 #include <QTreeView>
@@ -20,6 +23,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QUrl>
+#include <QJsonDocument>
 #include <QMessageBox>
 #include <QRegularExpression>
 #include <QEventLoop>
@@ -46,6 +50,14 @@ QString prompt(QWidget *parent,const QString &title,const QString &label,const Q
     const auto value=ok?guard->textValue():QString{};if(guard)guard->deleteLater();return value;
 }
 bool rust(Editor *editor){return editor&&!editor->removing()&&editor->syntaxer()&&editor->syntaxer()->language()==QSynedit::ProgrammingLanguage::Rust;}
+QString outlineConfiguration() {
+    // This local navigation preview is scoped to the file, edition and selected
+    // tools. Semantic actions always go through the running language server.
+    const QJsonArray settings{RustTools::edition(), RustTools::configuredPath("rust-analyzer"),
+                              RustTools::configuredPath("rustc"), qEnvironmentVariable("REDPANDA_RUST_ANALYZER"),
+                              qEnvironmentVariable("RUSTUP_TOOLCHAIN")};
+    return QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact));
+}
 template<class Visitor>
 void visitSymbols(const QPointer<RustOutlineModel> &model,const QModelIndex &parent,const QString &prefix,const Visitor &visit){
     QHash<QString,int> occurrences;
@@ -59,11 +71,28 @@ void visitSymbols(const QPointer<RustOutlineModel> &model,const QModelIndex &par
     }
 }
 }
-RustNavigation::RustNavigation(EditorManager *manager,RustLspClient *client,QTreeView *outline,QWidget *window,const std::function<Editor *(const QString &)> &open):QObject(window),mManager(manager),mClient(client),mWindow(window),mOutline(outline),mOutlineModel(new RustOutlineModel(outline)),mOpen(open){
+RustNavigation::RustNavigation(EditorManager *manager,RustLspClient *client,QTreeView *outline,QWidget *window,const QString &cacheDirectory,const std::function<Editor *(const QString &)> &open):QObject(window),mManager(manager),mClient(client),mWindow(window),mOutline(outline),mOutlineModel(new RustOutlineModel(outline)),mOpen(open),mOutlineCache(new RustOutlineCache(cacheDirectory,this)){
     outline->setModel(mOutlineModel);outline->setUniformRowHeights(true);
     connect(mOutlineModel,&QAbstractItemModel::modelAboutToBeReset,this,&RustNavigation::rememberOutlineView);
     connect(mOutlineModel,&QAbstractItemModel::modelReset,this,&RustNavigation::restoreOutlineView);
     connect(mOutlineModel,&RustOutlineModel::rejected,this,&RustNavigation::status);
+    mRestoreOutline.setSingleShot(true);
+    connect(&mRestoreOutline,&QTimer::timeout,this,&RustNavigation::restoreSavedOutline);
+    connect(mOutlineCache,&RustOutlineCache::restored,this,
+            [this](quint64 ticket,const QString &file,const QString &source,const QString &config,const QJsonArray &symbols) {
+        const QPointer<Editor> editor(mRestoreEditor);
+        if (ticket != mRestoreTicket || symbols.isEmpty() || !mOutlineModel || !editor || editor != active() ||
+            path(editor->filename()) != file || text(editor) != source || outlineConfiguration() != config)
+            return;
+        const QPointer<RustNavigation> self(this);
+        // A model reset can synchronously close or edit the document.
+        setSavedOutlineVisible(true);
+        if (!self || !mOutlineModel || ticket != mRestoreTicket)
+            return;
+        QString error;
+        if (!mOutlineModel->setSymbols(symbols,file,source,error) && self && ticket == mRestoreTicket)
+            setSavedOutlineVisible(false);
+    });
     mRefresh.setSingleShot(true);mRefresh.setInterval(500);connect(&mRefresh,&QTimer::timeout,this,&RustNavigation::refreshOutline);
     mSemanticDeadline.setSingleShot(true);
     connect(&mSemanticDeadline,&QTimer::timeout,this,&RustNavigation::resumeSemanticAction);
@@ -79,10 +108,49 @@ RustNavigation::RustNavigation(EditorManager *manager,RustLspClient *client,QTre
 }
 void RustNavigation::activateOutline(const QModelIndex &index){
     if(!mOutlineModel)return;const auto target=mOutlineModel->location(index);if(!target.valid)return;
+    auto current=active();
+    if(!current||path(current->filename())!=target.file)return;
     const QPointer<RustNavigation> self(this);const QPointer<Editor> editor=mOpen(target.file);
     if(!self||!editor)return;
     if(text(editor)!=target.source){scheduleOutlineRefresh();emit status(tr("La struttura è superata: aggiornamento in corso."));return;}
     if(target.line>=0&&target.line<editor->lineCount()&&target.character>=0&&target.character<=editor->lineText(target.line).size())editor->setCaretXYCentered({target.character,target.line});
+}
+void RustNavigation::setSavedOutlineVisible(bool visible) {
+    if (mShowingSaved != visible) {
+        mShowingSaved = visible;
+        emit savedOutlineVisible(visible);
+    }
+}
+void RustNavigation::editorIdentityChanged() {
+    const QPointer<RustNavigation> self(this);
+    ++mRestoreTicket;
+    mRestoreEditor.clear();
+    mRestoreFile.clear();
+    setSavedOutlineVisible(false);
+    if (!self) return;
+    mRestoreOutline.start(0);
+    scheduleOutlineRefresh();
+}
+void RustNavigation::restoreSavedOutline() {
+    const QPointer<RustNavigation> self(this);
+    const QPointer<Editor> editor(active());
+    const QString file=editor ? path(editor->filename()) : QString{};
+    if (!mOutlineModel || (editor == mRestoreEditor && file == mRestoreFile))
+        return;
+    const auto ticket=++mRestoreTicket;
+    mRestoreEditor=editor;
+    mRestoreFile=file;
+    if (mOutlineModel->file()!=file) {
+        setSavedOutlineVisible(false);
+        if (!self || !mOutlineModel || ticket!=mRestoreTicket) return;
+        mOutlineModel->clear();
+    }
+    if (!self || !editor || editor!=active() || ticket!=mRestoreTicket || !mOutlineModel ||
+        mOutlineModel->file()==file)
+        return;
+    // On a cache hit even an absent analyzer must not delay local navigation.
+    // Read the restored buffer, including unsaved edits from recovery.
+    mOutlineCache->restore(ticket,{file,text(editor),outlineConfiguration()});
 }
 void RustNavigation::setOutlineOptions(bool name,bool type,bool traits){if(mOutlineModel)mOutlineModel->setOptions(name,type,traits);}
 void RustNavigation::rememberOutlineView(){
@@ -119,7 +187,24 @@ void RustNavigation::attachEditors(){
         connect(editor,&Editor::focusInOccured,this,[this,editor]{
             const QPointer<RustNavigation> self(this);
             if(mOutlineModel&&mOutlineModel->file()!=path(editor->filename()))mOutlineModel->clear();
-            if(self)scheduleOutlineRefresh();
+            if(self){mRestoreOutline.start(0);scheduleOutlineRefresh();}
+        });
+        connect(editor,&Editor::showOccured,this,[this]{mRestoreOutline.start(0);scheduleOutlineRefresh();});
+        const auto renamed=[this,editor]{if(editor==active())editorIdentityChanged();};
+        connect(editor,&Editor::fileRenamed,this,renamed);
+        connect(editor,&Editor::fileSaveAsed,this,renamed);
+        connect(editor->document().get(),&QSynedit::Document::changed,this,[this,editor]{
+            const QPointer<RustNavigation> self(this);
+            if(editor==mRestoreEditor){
+                ++mRestoreTicket;
+                if(mShowingSaved){
+                    setSavedOutlineVisible(false);
+                    if(!self)return;
+                    if(mOutlineModel)mOutlineModel->clear();
+                    if(!self)return;
+                }
+            }
+            if(editor==active())scheduleOutlineRefresh();
         });
         connect(editor,&QSynedit::QSynEdit::changed,this,[this,editor]{
             if(cancelRequests(editor)&&editor==active())scheduleOutlineRefresh();
@@ -128,10 +213,10 @@ void RustNavigation::attachEditors(){
             const auto closedPath=path(editor->filename());if(!cancelRequests(editor))return;
             const QPointer<RustNavigation> self(this);
             if(mOutlineModel&&mOutlineModel->file()==closedPath)mOutlineModel->clear();
-            if(self){mOutlineViews.remove(closedPath);scheduleOutlineRefresh();}
+            if(self){mOutlineViews.remove(closedPath);if(editor==mRestoreEditor)editorIdentityChanged();else scheduleOutlineRefresh();}
         },Qt::DirectConnection);
     }
-    scheduleOutlineRefresh();
+    mRestoreOutline.start(0);scheduleOutlineRefresh();
 }
 Editor *RustNavigation::active()const{auto editor=mManager?mManager->getEditor():nullptr;return rust(editor)&&!editor->isNew()?editor:nullptr;}
 bool RustNavigation::cancelRequests(Editor *editor){
@@ -231,9 +316,13 @@ void RustNavigation::refreshOutline(){
     if(!rust(editor)||editor!=active()||!mClient)return;
     for(int id:mPending.keys())if(mPending.value(id).method=="textDocument/documentSymbol"){mPending.remove(id);mClient->cancel(id);if(!self||!mClient||!rust(editor))return;}
     const auto file=editor->filename(),source=mClient->documentText(file);const auto id=mClient->requestDocument("textDocument/documentSymbol",file);if(!self||!rust(editor))return;
-    if(id)mPending.insert(id,{"textDocument/documentSymbol",source,{},editor,{}});else retryOutline();
+    if(id){
+        Pending pending{"textDocument/documentSymbol",source,{},editor,{}};
+        pending.outlineConfiguration=outlineConfiguration();
+        mPending.insert(id,std::move(pending));
+    }else retryOutline();
 }
-void RustNavigation::receive(int id,const QString &,const QString &,int,const QJsonValue &value){
+void RustNavigation::receive(int id,const QString &,const QString &responseFile,int version,const QJsonValue &value){
     if(!mPending.contains(id))return;const auto pending=mPending.take(id);
     if(pending.action&&(pending.action!=mAction||!pending.editor||pending.editor!=active()||
        pending.editor->caretY()!=pending.line||pending.editor->caretX()!=pending.character))return;
@@ -258,8 +347,18 @@ void RustNavigation::receive(int id,const QString &,const QString &,int,const QJ
         const QPointer<RustNavigation> self(this);QString error;
         if(value.isNull()||value.isUndefined()){retryOutline();return;}
         if(!value.isArray()){emit status(tr("Risposta Struttura Rust non valida."));return;}
-        const bool ok=mOutlineModel->setSymbols(value.toArray(),path(pending.editor->filename()),pending.text,error);
-        if(!self)return;if(!ok){emit status(error);return;}mOutlineRetries=0;
+        const auto file=path(pending.editor->filename());
+        if(responseFile!=file || !mClient || version!=mClient->version(file) ||
+           pending.outlineConfiguration!=outlineConfiguration())return;
+        const auto symbols=value.toArray();
+        const auto ticket=++mRestoreTicket; // A late disk read cannot replace the server's reply.
+        const bool ok=mOutlineModel->setSymbols(symbols,file,pending.text,error);
+        if(!self)return;if(!ok){emit status(error);return;}
+        if(ticket!=mRestoreTicket || !pending.editor || pending.editor!=active() ||
+           file!=path(pending.editor->filename()) || text(pending.editor)!=pending.text)return;
+        mOutlineRetries=0;
+        mOutlineCache->save({file,pending.text,pending.outlineConfiguration},symbols);
+        setSavedOutlineVisible(false);
     }else if(pending.method=="textDocument/references")emit referencesReady(value.toArray());
     else if(pending.method=="rust-analyzer/expandMacro"){
         const auto object=value.toObject();if(!object.value("expansion").toString().isEmpty())emit generatedText(tr("Espansione %1").arg(object.value("name").toString()),object.value("expansion").toString());else emit status(tr("Nessuna macro espandibile alla posizione corrente."));

@@ -7,6 +7,9 @@
 #include <QPointer>
 #include <thread>
 #include "rustoutlinemodel.h"
+#include "rustoutlinecache.h"
+#include <QTemporaryDir>
+#include <QThreadPool>
 
 class RustOutlineChecks:public QObject {
     Q_OBJECT
@@ -23,6 +26,85 @@ class RustOutlineChecks:public QObject {
     static QStringList names(RustOutlineModel &m,const QModelIndex &parent={}){QStringList result;for(int row=0;row<m.rowCount(parent);++row)result.append(m.data(m.index(row,0,parent),RustOutlineModel::NameRole).toString());return result;}
     static QModelIndex named(RustOutlineModel &m,const QString &name,const QModelIndex &parent={}){for(int row=0;row<m.rowCount(parent);++row){const auto i=m.index(row,0,parent);if(m.data(i,RustOutlineModel::NameRole)==name)return i;const auto child=named(m,name,i);if(child.isValid())return child;}return {};}
 private slots:
+    void savedOutlineRequiresExactBufferFileAndConfiguration() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        RustOutlineCache cache(directory.path());
+        QSignalSpy hit(&cache,&RustOutlineCache::restored);
+        RustOutlineCache::Document document{"/probe.rs",source+"// 🦀 unsaved marker","2024"};
+        cache.save(document,fixture());
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        const auto entries=QDir(directory.path()).entryList({"*.outline"},QDir::Files);
+        QCOMPARE(entries.size(),1);
+        QFile record(directory.filePath(entries.first()));
+        QVERIFY(record.open(QIODevice::ReadOnly));
+        const auto good=record.readAll();
+        QVERIFY(!good.contains("unsaved marker"));
+        record.close();
+        cache.restore(1,document);
+        QTRY_COMPARE(hit.size(),1);
+        QCOMPARE(hit.takeFirst().at(4).toJsonArray(),fixture());
+        const auto miss=[&](RustOutlineCache::Document input) {
+            cache.restore(2,std::move(input));
+            QThreadPool::globalInstance()->waitForDone(5000);
+            QCoreApplication::processEvents();
+            QCOMPARE(hit.size(),0);
+        };
+        auto different=document;
+        different.text.replace("marker","markEr");
+        miss(different);
+        different=document;
+        different.configuration="2021";
+        miss(different);
+        different=document;
+        different.file="/other.rs";
+        miss(different);
+        QList<QByteArray> damaged{good.left(31),QByteArray(1024*1024+100,'x'),good};
+        damaged.last()[damaged.last().size()-4]^=1;
+        for(const auto &bytes:damaged){
+            QVERIFY(record.open(QIODevice::WriteOnly|QIODevice::Truncate));
+            QCOMPARE(record.write(bytes),bytes.size());record.close();
+            miss(document);
+        }
+        cache.save(document,fixture());
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        cache.restore(3,document);
+        QTRY_COMPARE(hit.size(),1);
+    }
+
+    void cacheCoalescesReadsFinishesWritesAndSurvivesUnwritableDirectory() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const RustOutlineCache::Document document{"/a.rs",source,"2024"};
+        {
+            RustOutlineCache cache(directory.path());
+            for(int i=0;i<50;++i)cache.save(document,{});
+            cache.save(document,fixture());
+            cache.restore(1,document); // Destroy the owner with I/O outstanding.
+        }
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        RustOutlineCache reader(directory.path());
+        QSignalSpy hit(&reader,&RustOutlineCache::restored);
+        reader.restore(1,document);
+        reader.restore(2,document);
+        reader.restore(3,document);
+        QTRY_COMPARE(hit.size(),1);
+        const auto reply=hit.takeFirst();
+        QCOMPARE(reply.at(0).toULongLong(),3U);
+        QCOMPARE(reply.at(4).toJsonArray(),fixture());
+        QFile blocker(directory.filePath("file"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));blocker.close();
+        RustOutlineCache blocked(blocker.fileName()+"/cache");
+        blocked.save(document,fixture());
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        QVERIFY(QFileInfo(blocker).isFile());
+        // A valid empty server reply supersedes older symbols for this exact text.
+        reader.save(document,{});
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        reader.restore(4,document);
+        QTRY_COMPARE(hit.size(),1);
+        QVERIFY(hit.first().at(4).toJsonArray().isEmpty());
+    }
     void matchingImplKeepsAmbiguousDeclarationsSeparate(){
         RustOutlineModel model;QString error;
         auto tree=fixture();

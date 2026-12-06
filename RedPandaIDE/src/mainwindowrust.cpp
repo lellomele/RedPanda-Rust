@@ -107,7 +107,14 @@ void MainWindow::initRustWorkspace() {
     };
     connect(mEditorManager,&EditorManager::editorOpenned,this,attach);attach();
     ui->classBrowser->hide();auto outline=new QTreeView(ui->tabStructure);outline->setObjectName("rustOutline");outline->setHeaderHidden(true);ui->tabStructure->layout()->addWidget(outline);
-    mRustNavigation=new RustNavigation(mEditorManager,mRustLanguageClient,outline,this,[this](const QString &file){return openFile(file);});
+    const QString outlineCache=QDir(pSettings->dirs().config()).filePath("outline-cache");
+    mRustNavigation=new RustNavigation(mEditorManager,mRustLanguageClient,outline,this,outlineCache,[this](const QString &file){return openFile(file);});
+    auto savedOutline=new QLabel(tr("Struttura salvata · in attesa di rust-analyzer"),ui->tabStructure);
+    savedOutline->setObjectName("rustSavedOutlineStatus");
+    savedOutline->setWordWrap(true);
+    savedOutline->hide();
+    ui->tabStructure->layout()->addWidget(savedOutline);
+    connect(mRustNavigation,&RustNavigation::savedOutlineVisible,savedOutline,&QWidget::setVisible);
     mRustNavigation->setOutlineOptions(pSettings->ui().classBrowserSortAlpha(),pSettings->ui().classBrowserSortType(),pSettings->ui().classBrowserShowInherited());
     mClassBrowser_Sort_By_Name->setObjectName("rustOutlineSortName");mClassBrowser_Sort_By_Type->setObjectName("rustOutlineSortType");
     mClassBrowser_Show_Inherited->setObjectName("rustOutlineShowTraits");

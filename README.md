@@ -20,6 +20,8 @@ Per il debug installare [CodeLLDB 1.12.3](https://github.com/vadimcn/codelldb/re
 
 ## Uso
 
+Alla riapertura di una scheda, **Struttura** può già mostrare i simboli dell’ultima analisi. Il pannello li rende navigabili quando il percorso e il testo dell’editor coincidono con quelli analizzati. La dicitura «Struttura salvata» scompare quando rust-analyzer aggiorna l’albero. La prima analisi di un file richiede rust-analyzer. Un documento recuperato come nuova scheda entra nell’analisi dopo il primo salvataggio. I dati riutilizzabili risiedono in `config/outline-cache`.
+
 - **File singolo:** aprire o salvare un `.rs`, quindi Compila, Controlla, Esegui o Avvia debug Rust. Viene usato `rustc`, senza richiedere `Cargo.toml`; gli output risiedono in una cartella temporanea. Sono disponibili anche test, rustfmt, assembly e IR LLVM.
 - **Progetto Cargo:** aprire `Cargo.toml` con **File → Apri progetto Cargo**, oppure creare un progetto Rust. Sono disponibili build, check, run, test, Clippy, fmt, documentazione, benchmark e download delle dipendenze.
 - **Opzioni progetto/file:** selezionare profilo Debug/Release, package, target, feature, piattaforma, argomenti, ambiente e cartella di esecuzione. Per un file singolo si applicano le opzioni rustc, profilo, piattaforma e parametri di esecuzione.

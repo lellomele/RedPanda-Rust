@@ -641,7 +641,62 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
     const auto outlineSource=outlineInput.isEmpty()?QString{}:QFileInfo(outlineInput).absoluteFilePath();
     if(!outlineSource.isEmpty()){
         const auto phase=qEnvironmentVariable("RUST_OUTLINE_CHECK_PHASE");
-        if(phase=="resume"){
+        if(phase=="saved-offline" || phase=="saved-reconcile" || phase=="saved-miss"){
+            const QPointer<Editor> editor(mEditorManager->getEditor());
+            auto view=findChild<QTreeView *>("rustOutline");
+            auto badge=findChild<QLabel *>("rustSavedOutlineStatus");
+            const auto model=mRustNavigation?mRustNavigation->outlineModel():nullptr;
+            check("Restored file is active",editor && QFileInfo(editor->filename())==QFileInfo(outlineSource));
+            const auto method=[&]() -> QModelIndex {
+                if(!model || model->file()!=outlineSource)return {};
+                for(int i=0;i<model->rowCount();++i){
+                    const auto type=model->index(i,0);
+                    if(type.data(RustOutlineModel::NameRole)!="ContaLitri")continue;
+                    for(int j=0;j<model->rowCount(type);++j){
+                        const auto child=model->index(j,0,type);
+                        if(child.data(RustOutlineModel::NameRole)=="set")return child;
+                    }
+                }
+                return {};
+            };
+            const auto wait=[&](const std::function<bool()> &condition,int ms){
+                QElapsedTimer clock;clock.start();
+                while(!condition()&&clock.elapsed()<ms)QTest::qWait(10);
+                return condition();
+            };
+            if(phase=="saved-miss"){
+                check("Incompatible snapshot never supplies a navigable symbol",
+                      !wait([&]{return method().isValid() || (badge&&!badge->isHidden());},2500));
+            }else{
+                const bool cached=wait([&]{return badge&&!badge->isHidden()&&method().isValid();},4000);
+                check("Saved method available in the active buffer before server response",cached);
+                if(cached && editor && view){
+                    const QPersistentModelIndex old(method());
+                    const auto destination=model->location(old);
+                    editor->setCaretXYCentered({0,0});view->setCurrentIndex(old);
+                    QTest::keyClick(view,Qt::Key_Return);
+                    check("Saved method activation reaches the validated coordinates",
+                          editor->caretY()==destination.line && editor->caretX()==destination.character &&
+                          destination.line==17 && destination.character==7);
+                    if(phase=="saved-reconcile"){
+                        check("Live symbols replace the preview",
+                              wait([&]{return badge->isHidden()&&method().isValid()&&!old.isValid();},120000));
+                    }else{
+                        const auto contents=editor->text();
+                        const bool modified=editor->modified();
+                        editor->setContent("// shifted in memory\n"+contents);
+                        check("Editing immediately invalidates saved navigation",
+                              badge->isHidden() && !old.isValid() && !method().isValid());
+                        editor->setContent(contents);
+                        editor->setModified(modified);
+                    }
+                }
+            }
+            QSaveFile report(outputDir+"/checks.json");
+            if(!report.open(QIODevice::WriteOnly))return 1;
+            const auto payload=QJsonDocument(QJsonObject{{"failed",failed},{"checks",checks}}).toJson();
+            return report.write(payload)==payload.size() && report.commit() && failed==0 ? 0 : 1;
+        }else if(phase=="resume"){
             const auto name=findChild<QAction *>("rustOutlineSortName"),type=findChild<QAction *>("rustOutlineSortType"),traits=findChild<QAction *>("rustOutlineShowTraits");
             check("Structure preferences survive restart",name&&type&&traits&&name->isChecked()&&type->isChecked()&&!traits->isChecked());
             check("Interrupted session restores open file",mEditorManager->getOpenedEditor(outlineSource)!=nullptr);

@@ -14,12 +14,12 @@
 #include <functional>
 #include "rusttextedits.h"
 #include "rustoutlinemodel.h"
-class Editor;class EditorManager;class RustLspClient;class QTreeView;class QWidget;
+class Editor;class EditorManager;class RustLspClient;class RustOutlineCache;class QTreeView;class QWidget;
 class RustNavigation final:public QObject{
     Q_OBJECT
 public:
     RustNavigation(EditorManager *manager,RustLspClient *client,QTreeView *outline,QWidget *window,
-        const std::function<Editor *(const QString &)> &openFile);
+        const QString &cacheDirectory,const std::function<Editor *(const QString &)> &openFile);
     void attachEditors();
     void references();
     void rename();
@@ -33,6 +33,7 @@ public:
     void activateOutline(const QModelIndex &index);
     RustOutlineModel *outlineModel() const {return mOutlineModel;}
 signals:
+    void savedOutlineVisible(bool visible);
     void status(const QString &text);
     void referencesReady(const QJsonArray &locations);
     void generatedText(const QString &title,const QString &text);
@@ -41,6 +42,7 @@ private:
     struct Pending {
         QString method,text,oldName;QPointer<Editor> editor;QHash<QString,QString> snapshot;
         QJsonObject arguments;int line=-1,character=-1;quint64 action=0;bool retryAfterIndexing=false;
+        QString outlineConfiguration;
     };
     Editor *active()const;
     bool synchronizeEditor(Editor *editor);
@@ -54,6 +56,9 @@ private:
     void refreshOutline();
     void scheduleOutlineRefresh();
     void retryOutline();
+    void restoreSavedOutline();
+    void setSavedOutlineVisible(bool visible);
+    void editorIdentityChanged();
     QPointer<EditorManager> mManager;
     QPointer<RustLspClient> mClient;
     QPointer<QWidget> mWindow;
@@ -61,6 +66,12 @@ private:
     QPointer<RustOutlineModel> mOutlineModel;
     std::function<Editor *(const QString &)> mOpen;
     QTimer mRefresh;
+    RustOutlineCache *mOutlineCache;
+    QTimer mRestoreOutline;
+    QPointer<Editor> mRestoreEditor;
+    QString mRestoreFile;
+    quint64 mRestoreTicket=0;
+    bool mShowingSaved=false;
     QTimer mSemanticDeadline;
     QElapsedTimer mSemanticAge;
     int mSemanticDelay=1000;

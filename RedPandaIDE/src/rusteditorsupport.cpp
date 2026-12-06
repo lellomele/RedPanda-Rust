@@ -3,6 +3,7 @@
 #include "rusteditorsupport.h"
 #include "rustsnippet.h"
 #include "editor.h"
+#include <qsynedit/document.h>
 #include "settings.h"
 #include "settings/codecompletionsettings.h"
 #include "settings/editorsettings.h"
@@ -58,8 +59,14 @@ RustEditorSupport::RustEditorSupport(Editor *editor,RustLspClient *client):QObje
     connect(&mHover,&QTimer::timeout,this,&RustEditorSupport::hover);
     connect(&mSignature,&QTimer::timeout,this,&RustEditorSupport::signatureHelp);
     connect(mPopup,&QListWidget::itemClicked,this,[this]{acceptCompletion();});
+    // QSynEdit::changed tracks editing commands. A reload or recovery can
+    // replace the underlying document without creating an undo command.
+    connect(editor->document().get(),&QSynedit::Document::changed,this,[this]{
+        ++mRevision;
+        mSync.start();
+    });
     connect(editor,&QSynedit::QSynEdit::changed,this,[this]{
-        ++mRevision;mExplicitPending=false;mRetryCompletion.stop();dismiss();QToolTip::hideText();mHover.stop();
+        mExplicitPending=false;mRetryCompletion.stop();dismiss();QToolTip::hideText();mHover.stop();
         if(mClient){mClient->cancel(mHoverId);mClient->cancel(mDefinitionId);}
         if(mClient)mClient->cancel(mSignatureId);mSignatureId=0;mSignature.stop();
         mHoverId=mDefinitionId=0;
