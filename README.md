@@ -1,61 +1,65 @@
+[ENG](README.md) | [ITA](README.it.md)
+
 # Red Panda Rust
 
-IDE desktop per lo sviluppo e la didattica di Rust, derivata da [RedPanda-CPP di Raffaele Mele](https://github.com/lellomele/RedPanda-CPP), con interfaccia Qt e editor QSynEdit. Include compilazione, esecuzione, test, formattazione, analisi semantica, completamento, refactoring, debug e Git.
+Red Panda Rust is a desktop IDE for learning, teaching and developing in Rust. It is derived from [Raffaele Mele’s RedPanda-CPP fork](https://github.com/lellomele/RedPanda-CPP) and uses Qt and the QSynEdit editor. You can compile and run a single Rust file, work with a Cargo project, navigate and refactor code, debug and use Git.
 
-**Versione beta per Windows x64:** versione per la valutazione su esercizi e progetti reali. Conservare una copia dei propri sorgenti e della cartella `config` prima dell'aggiornamento.
+**1.0.0-beta.7 for Windows x64** · [Download for Windows](https://github.com/lellomele/RedPanda-Rust/releases/download/v1.0.0-beta.7/RedPandaRust-1.0.0-beta.7.zip) · [Download the sources](https://github.com/lellomele/RedPanda-Rust/releases/download/v1.0.0-beta.7/RedPandaRust-1.0.0-beta.7-Sources.zip) · [Release notes](https://github.com/lellomele/RedPanda-Rust/releases/tag/v1.0.0-beta.7)
 
-## Installazione
+This beta is available for evaluation on exercises and real projects. Back up your own source files and the `config` folder before upgrading.
 
-Su Windows estrarre il pacchetto e avviare **RedPandaRust.exe**. Qt e le librerie dell'interfaccia sono inclusi. Le preferenze portabili e il recupero dei documenti risiedono nella cartella `config` accanto all'eseguibile; conservarla durante gli aggiornamenti.
+## Installation
 
-Installare una toolchain Rust funzionante tramite [rustup](https://rustup.rs), con il linker MSVC o GNU corrispondente. Aggiungere i componenti:
+Extract the ZIP to a writable folder and run **RedPandaRust.exe**. The package includes Qt and the UI libraries. To keep your preferences, tabs and recovery data, close the previous version and copy its `config` folder next to the new executable before the first launch.
+
+Install a Rust toolchain with [rustup](https://rustup.rs) and the linker for your MSVC or GNU target. Add the Rust components with this command.
 
 ```text
 rustup component add rust-analyzer rust-src rustfmt clippy
 ```
 
-Cartella di lavoro e percorsi dei file salvati aperti vengono registrati anche durante la sessione. La riapertura dei file rispetta la preferenza di caricamento automatico dell'ultima sessione; il recupero dei contenuti non salvati resta periodico, secondo l'intervallo configurato. Su Windows la diagnostica dei crash nativi salva `diagnostics.log.native-crash.log` e, quando possibile, `crash-*.dmp` nella cartella `config`; un avviso compare al successivo avvio.
+For debugging, install [CodeLLDB 1.12.3](https://github.com/vadimcn/codelldb/releases/tag/v1.12.3). The VS Code extension also works. The IDE searches `%USERPROFILE%\.cargo\bin`, `$CARGO_HOME/bin` and `PATH` for Rust tools, and VS Code’s extensions folder for CodeLLDB. Under **Tools → Options → Rust**, open the compiler tools page (`Strumenti del compilatore`) to configure paths, the debugger and the Rust edition for stand-alone files. **Verifica strumenti** lists the tool versions found.
 
-Per il debug installare [CodeLLDB 1.12.3](https://github.com/vadimcn/codelldb/releases/tag/v1.12.3), anche come estensione di Visual Studio Code. Gli strumenti Rust e CodeLLDB sono esterni alla distribuzione. La IDE rileva `%USERPROFILE%\.cargo\bin`, `$CARGO_HOME/bin`, PATH e CodeLLDB nelle estensioni di VS Code. I percorsi, il debugger e l'edizione dei file singoli si configurano in **Strumenti → Opzioni → Rust → Strumenti del compilatore**. **Verifica strumenti** mostra le versioni rilevate.
+The IDE records the working folder and the paths of open files during a session. Enable automatic reopening of the last session to restore those tabs. Unsaved text is recovered at the interval configured in the interface and workspace preferences. After a native Windows crash, check `config/diagnostics.log.native-crash.log` and any `crash-*.dmp` file. The IDE also shows a notice on the next launch.
 
-## Uso
+## Usage
 
-Alla riapertura di una scheda, **Struttura** può già mostrare i simboli dell’ultima analisi. Il pannello li rende navigabili quando il percorso e il testo dell’editor coincidono con quelli analizzati. La dicitura «Struttura salvata» scompare quando rust-analyzer aggiorna l’albero. La prima analisi di un file richiede rust-analyzer. Un documento recuperato come nuova scheda entra nell’analisi dopo il primo salvataggio. I dati riutilizzabili risiedono in `config/outline-cache`.
+When you reopen a tab, the **Structure** panel can immediately show the types and methods from the last analysis. If the file path, editor text and analysis configuration match, select a symbol to jump to its definition. The saved-outline indicator disappears when rust-analyzer refreshes the tree. A first analysis requires rust-analyzer. Save a document recovered into a new tab once to enable analysis. Reusable outlines are stored in `config/outline-cache`.
 
-- **File singolo:** aprire o salvare un `.rs`, quindi Compila, Controlla, Esegui o Avvia debug Rust. Viene usato `rustc`, senza richiedere `Cargo.toml`; gli output risiedono in una cartella temporanea. Sono disponibili anche test, rustfmt, assembly e IR LLVM.
-- **Progetto Cargo:** aprire `Cargo.toml` con **File → Apri progetto Cargo**, oppure creare un progetto Rust. Sono disponibili build, check, run, test, Clippy, fmt, documentazione, benchmark e download delle dipendenze.
-- **Opzioni progetto/file:** selezionare profilo Debug/Release, package, target, feature, piattaforma, argomenti, ambiente e cartella di esecuzione. Per un file singolo si applicano le opzioni rustc, profilo, piattaforma e parametri di esecuzione.
-- **Analisi:** rust-analyzer legge anche le modifiche non salvate. **Ctrl+Spazio** apre il completamento; Invio/Tab confermano, Esc chiude, **F12 / Ctrl+clic** aprono la definizione. Il menu Refactoring offre riferimenti, rinomina con anteprima, azioni Rust ed espansione delle macro. Struttura mostra tipi, metodi e campi con icone colorate proporzionate al font; i pulsanti ordinano per nome/tipo e mostrano gli impl dei trait. Completamento, tooltip e firme si configurano nelle preferenze dell'editor.
-- **Snippet e template:** **Ctrl+Alt+Spazio** inserisce uno snippet Rust e Tab passa tra i campi. Le raccolte e il template Rust sono modificabili nelle preferenze dell'editor.
-- **Debug:** impostare breakpoint con un clic nel margine, dal menu contestuale o con **Ctrl+F4**, poi avviare il debug. **Ctrl+F5 / Esegui fino al cursore** avvia la compilazione e il debug fino alla riga selezionata oppure prosegue una sessione ferma; altri breakpoint possono fermare prima il programma. Le righe senza codice eseguibile possono essere spostate dal debugger alla riga utile successiva o rifiutate, con un messaggio. Dopo avere modificato i sorgenti riavviare il debug per ricompilare. Il pannello Rust offre thread, stack, variabili, watch, modifica dei valori, input del programma, memoria, disassemblato e comandi LLDB. Sono disponibili passi, continua, pausa, breakpoint condizionali, hit condition, logpoint, breakpoint sulle funzioni e watchpoint sulle variabili supportate dal debugger.
-- **Git:** configurare Git nelle preferenze Strumenti. Il menu permette repository, staging, commit, branch, merge, cronologia, remoti, fetch, pull e push. Git deve essere installato separatamente.
+- **Single file.** Open or save a `.rs` file, then compile, check, run or debug it. The IDE invokes `rustc` directly and places build output in a temporary folder. Tests, rustfmt, assembly and LLVM IR output are also available.
+- **Cargo project.** Open `Cargo.toml` from the File menu or create a Rust project. The project commands cover build, check, run, test, Clippy, formatting, documentation, benchmarks and fetching dependencies.
+- **Build and run options.** Select the Debug or Release profile, package, target, features, platform, arguments, environment and working directory. Stand-alone files support rustc options, profiles, platforms and run arguments.
+- **Code navigation and editing.** rust-analyzer reads unsaved edits. **Ctrl+Space** opens completion, Enter or Tab accepts and Esc dismisses. **F12** or **Ctrl+click** opens a definition. The Refactoring menu offers references, Rename with preview, code actions and macro expansion. Structure displays types, methods and fields with colored icons sized to the font. Its toolbar sorts by name or kind and toggles trait implementations. Editor preferences control completion, tooltips and signature help.
+- **Snippets and templates.** **Ctrl+Alt+Space** inserts a Rust snippet. Tab moves between fields. Edit snippet collections and the Rust file template in editor preferences.
+- **Debugging.** Set a breakpoint in the gutter, from the context menu or with **Ctrl+F4**. **Ctrl+F5 / Run to Cursor** builds and starts debugging up to the selected line, or resumes a paused session. Other breakpoints can stop execution earlier. The debugger may move a breakpoint on a non-executable line to the next executable line or report that it could not set it. Restart debugging after source edits to rebuild. The Rust debug panel provides threads, stack frames, variables, watches, value editing, program input, memory, disassembly and LLDB commands. You can step, continue, pause and use conditional breakpoints, hit conditions, logpoints, function breakpoints and watchpoints on supported variables.
+- **Git.** Install Git separately and configure it in the tools preferences. The Git menu supports repositories, staging, commits, branches, merges, history, remotes, fetch, pull and push.
 
-Le diagnostiche del compilatore sono navigabili nel pannello Problemi; la console accetta input e permette di interrompere i processi. **Progetto Rust → Pulisci artefatti Cargo** mostra la cartella effettiva e sposta gli artefatti nel Cestino dopo conferma; rifiuta cartelle con sorgenti, documenti aperti o collegamenti e cambiamenti successivi all'anteprima. Il recupero periodico si configura nelle preferenze Interfaccia e area di lavoro.
+Select a compiler diagnostic in the Problems panel to jump to the source. The run console accepts input and can stop a process. The Cargo artifact cleanup command shows the destination before moving artifacts to the Recycle Bin. It protects folders with source files, open documents or links and checks whether the contents changed after the preview.
 
-Per il debug passo passo preferire il profilo **Debug**: le ottimizzazioni Release possono eliminare variabili o rendere alcune righe non raggiungibili separatamente.
+Use the **Debug** profile when stepping through code. Release optimizations can remove variables or combine source lines into one instruction.
 
-## Requisiti e limiti
+## Requirements and limits
 
-Windows 10 versione 1809 o successiva, oppure Windows 11, x64; Rust 1.85+ per l'edizione 2024. La distribuzione Windows è verificata con Qt 6.11.2, Rust/rust-analyzer 1.98.0 e CodeLLDB 1.12.3. La versione Linux è rimandata; si conservano architettura multipiattaforma e risorse desktop per una futura ripresa.
+Windows 10 version 1809 or later, or Windows 11, x64. The 2024 edition requires Rust 1.85 or later. The Windows distribution was verified with Qt 6.11.2, Rust and rust-analyzer 1.98.0, and CodeLLDB 1.12.3. Linux distribution is deferred.
 
-L'indicizzazione iniziale può richiedere tempo. Per l'analisi semantica e la Struttura i file nuovi devono essere salvati almeno una volta; le modifiche successive sono analizzate anche prima del salvataggio. Se rust-analyzer si arresta, la IDE effettua tentativi di riavvio limitati; **Strumenti → Riavvia rust-analyzer** consente di riprovare. Sono analizzati fino a 128 documenti, 8 MiB di testo UTF-16 per documento e 64 MiB complessivi; questi limiti non impediscono di aprire o compilare file più grandi. Le diagnostiche del server sono nell'editor; build/check si eseguono esplicitamente.
+Initial indexing can take time. Save a new file once to enable semantic analysis and Structure. Subsequent edits are analyzed before saving. If rust-analyzer exits, the IDE makes a limited number of restart attempts. You can restart it from Tools. Analysis covers up to 128 documents, 8 MiB of UTF-16 text per document and 64 MiB total. You can still open or compile larger files. The editor displays server diagnostics. Use Build or Check when you need compiler results.
 
-Rinomina e azioni modificano i buffer con anteprima e annullamento; il salvataggio resta esplicito. Le operazioni LSP che creano, rinominano o eliminano file e i comandi arbitrari del server sono rifiutati. Gli snippet LSP supportano campi semplici, valori predefiniti e scelte; trasformazioni, campi annidati e riferimenti ripetuti non sono espansi. La formattazione esplicita usa Cargo/rustfmt sui file salvati; l'opzione di formattazione al salvataggio usa rustfmt sul buffer e legge l'edizione Cargo, anche ereditata dal workspace. Un risultato superato viene ignorato; in caso di errore di formattazione il testo originale viene conservato.
+Rename and code actions update editor buffers with preview and undo. Save explicitly to write the changes to disk. The IDE rejects LSP operations that create, rename or delete files, and arbitrary server commands. LSP snippets support simple fields, defaults and choices. Transformations, nested fields and repeated references are not expanded. Explicit formatting uses Cargo or rustfmt on saved files. Format-on-save runs rustfmt on the editor buffer and respects the Cargo edition, including one inherited from the workspace. Stale results are discarded. A formatting failure preserves the original text.
 
-Output massimo 16 MiB per comando e 10.000 righe nella console. L'ispezione delle variabili avviene a pagine di 200 elementi, fino a 20.000 per contenitore; la cache è limitata a 32 MiB. La console di esecuzione non è un emulatore di terminale; il debugger Windows usa ConPTY. Per Rust si usano i test Cargo/rustc; i pannelli per gare C/C++ non sono esposti.
+Command output is limited to 16 MiB per command and the console to 10,000 lines. Variable inspection requests 200 entries per page, up to 20,000 per container, with a 32 MiB cache. The run console supports program input but does not emulate a full terminal. The Windows debugger uses ConPTY. Use Cargo or rustc to run Rust tests. The C/C++ contest panels are hidden.
 
-## Compilazione
+## Build from source
 
-Richiede CMake, Ninja, C++17 e un kit Qt 6.8+ compatibile con il compilatore C++. Componenti Qt: Core, Concurrent, Gui, LinguistTools, Network, PrintSupport, Svg, Test, Widgets, Xml.
+The build requires CMake, Ninja, a C++17 compiler and a compatible Qt 6.8+ kit with Core, Concurrent, Gui, LinguistTools, Network, PrintSupport, Svg, Test, Widgets and Xml.
 
 ```powershell
-tools/build-rust-windows.ps1 -QtRoot <kit-Qt> -CompilerRoot <MinGW>
+tools/build-rust-windows.ps1 -QtRoot <Qt-kit> -CompilerRoot <MinGW>
 ```
 
-Per ottenere la cartella portabile e il relativo ZIP con dipendenze, licenze e impronte SHA-256, aggiungere `-PackageRoot <cartella-di-destinazione>`. La cartella e lo ZIP devono avere un nome disponibile. Per indicare l’interprete Python usare `-Python <percorso-python.exe>`.
+To produce the portable folder and ZIP with dependencies, licenses and SHA-256 checksums, add `-PackageRoot <destination>`. Choose a destination with available folder and archive names. Use `-Python <path-to-python.exe>` to select the interpreter used for packaging.
 
-`tools/package-rust.py` completa DLL e licenze. Per eseguire i test configurare CMake con `BUILD_TESTING=ON`, compilare `all-test-targets` ed eseguire `ctest --output-on-failure`. Le prove del debugger richiedono CodeLLDB; `REDPANDA_TEST_CODELLDB` ne può indicare il percorso. `REDPANDA_UI_CHECKS=ON` abilita esclusivamente la build dedicata ai controlli grafici; i pacchetti di produzione lo disabilitano.
+`tools/package-rust.py` collects DLLs and licenses. To run the tests, configure CMake with `BUILD_TESTING=ON`, build `all-test-targets` and run `ctest --output-on-failure`. Debugger tests require CodeLLDB and accept its path in `REDPANDA_TEST_CODELLDB`. Enable `REDPANDA_UI_CHECKS` only for a dedicated UI test build. Production packages disable it.
 
-## Copyright
+## Copyright and license
 
-Il codice originale RedPanda-CPP/QSynEdit è di Roy Qu (`royqh1979`) e dei contributori. Le modifiche del fork rmele e l'adattamento Rust recano **Copyright © 2026 Ing. prof. Raffaele Mele (lellomele@gmail.com)**. GPL-3.0-or-later. Provenienza, parti riutilizzate e dipendenze sono documentate in [ATTRIBUTIONS.md](ATTRIBUTIONS.md); gli avvisi originali sono conservati.
+The original RedPanda-CPP and QSynEdit code is by Roy Qu (`royqh1979`) and the contributors. The rmele fork changes and Rust adaptation are **Copyright © 2026 Ing. prof. Raffaele Mele (lellomele@gmail.com)**. Red Panda Rust is licensed under GPL-3.0-or-later. Original copyright notices are retained. [Attributions and third-party notices](ATTRIBUTIONS.md) · [License](LICENSE)
