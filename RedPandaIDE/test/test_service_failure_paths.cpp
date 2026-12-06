@@ -15,6 +15,58 @@
 static QByteArray readFile(const QString &path) {
     QFile f(path); if (!f.open(QIODevice::ReadOnly)) return {}; return f.readAll();
 }
+void TestServiceFailurePaths::open_journals_merge_only_after_successful_commit() {
+    QTemporaryDir directory;
+    const auto primary = directory.filePath("lastopens.json");
+    const auto state = [](const QString &file) {
+        return QJsonObject{{"files", QJsonArray{QJsonObject{{"filename", file}, {"focused", true}, {"caretY", 9}}}}};
+    };
+    QString error;
+    QStringList notices;
+    {
+        SessionStore::OpenJournal first, second;
+        first.acquire(primary, true, notices);
+        QVERIFY(first.write(state("unavailable.rs"), error));
+        second.acquire(primary, true, notices);
+        QVERIFY(second.write(state("second.rs"), error));
+        QCOMPARE(QJsonDocument::fromJson(readFile(primary)).object(), state("unavailable.rs"));
+        QCOMPARE(QDir(directory.path()).entryList({"lastopens-window-*.json"}, QDir::Files).size(), 1);
+    }
+    {
+        SessionStore::OpenJournal merged;
+        auto restored = merged.acquire(primary, true, notices);
+        const auto entries = restored.value("files").toArray();
+        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries.first().toObject().value("caretY").toInt(), 9);
+        auto tooBig = restored;
+        tooBig["extra"] = QString(4*1024*1024, 'x');
+        QVERIFY(!merged.write(tooBig, error));
+        QCOMPARE(QDir(directory.path()).entryList({"lastopens-window-*.json"}, QDir::Files).size(), 1);
+        QVERIFY(merged.write(restored, error));
+        QCOMPARE(QDir(directory.path()).entryList({"lastopens-window-*.json"}, QDir::Files).size(), 0);
+        QCOMPARE(QJsonDocument::fromJson(readFile(primary)).object(), restored);
+    }
+    QVERIFY(notices.isEmpty());
+}
+void TestServiceFailurePaths::rejected_journal_is_archived_without_data_loss() {
+    for (const auto &invalid : QList<QByteArray>{"{", "{}", QByteArray(4*1024*1024+1, 'x')}) {
+        QTemporaryDir directory;
+        const auto primary = directory.filePath("lastopens.json");
+        QFile seed(primary);
+        QVERIFY(seed.open(QIODevice::WriteOnly));
+        QCOMPARE(seed.write(invalid), invalid.size());
+        seed.close();
+        SessionStore::OpenJournal journal;
+        QStringList notices;
+        auto state = journal.acquire(primary, true, notices);
+        QVERIFY(!notices.isEmpty());
+        QString error;
+        QVERIFY(journal.write(state, error));
+        const auto archived = QDir(directory.path()).entryList({"lastopens.json.retained-*"}, QDir::Files);
+        QCOMPARE(archived.size(), 1);
+        QCOMPARE(readFile(directory.filePath(archived.first())), invalid);
+    }
+}
 void TestServiceFailurePaths::native_crash_records_error_and_dump(){
 #ifdef Q_OS_WIN
     QTemporaryDir dir;QVERIFY(dir.isValid());

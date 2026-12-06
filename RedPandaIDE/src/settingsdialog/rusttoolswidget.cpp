@@ -40,7 +40,7 @@ RustToolsWidget::RustToolsWidget(const QString &name,const QString &group,IconsM
     editionHelp->setWordWrap(true);layout->addRow(editionHelp);
     mVerify=new QPushButton(tr("Verifica strumenti"),this);mVerify->setObjectName("verifyRustTools");layout->addRow(mVerify);
     mProbe=new QProcess(this);mProbe->setProcessChannelMode(QProcess::MergedChannels);
-    mTimeout=new QTimer(this);mTimeout->setSingleShot(true);mTimeout->setInterval(5000);
+    mTimeout=new QTimer(this);mTimeout->setSingleShot(true);mTimeout->setInterval(90000);
     connect(mTimeout,&QTimer::timeout,this,[this]{mTimedOut=true;mProbe->kill();});
     connect(mProbe,&QProcess::readyReadStandardOutput,this,[this]{
         const QByteArray chunk=mProbe->readAllStandardOutput();

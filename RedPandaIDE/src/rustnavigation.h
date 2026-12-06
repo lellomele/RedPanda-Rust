@@ -5,7 +5,9 @@
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QJsonValue>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -21,7 +23,7 @@ public:
     void attachEditors();
     void references();
     void rename();
-    int renameTo(const QString &name);
+    bool renameTo(const QString &name);
     void searchSymbols();
     void macroExpansion();
     void codeActions();
@@ -36,11 +38,18 @@ signals:
     void generatedText(const QString &title,const QString &text);
     void editsApplied(int documents,int edits);
 private:
-    struct Pending {QString method,text,oldName;QPointer<Editor> editor;QHash<QString,QString> snapshot;};
+    struct Pending {
+        QString method,text,oldName;QPointer<Editor> editor;QHash<QString,QString> snapshot;
+        QJsonObject arguments;int line=-1,character=-1;quint64 action=0;bool retryAfterIndexing=false;
+    };
     Editor *active()const;
-    bool synchronize(bool waitForAnalysis=true);
+    bool synchronizeEditor(Editor *editor);
+    bool synchronizeWorkspace(QHash<QString,QString> *snapshot);
+    void rememberOutlineView();
+    void restoreOutlineView();
     bool cancelRequests(Editor *editor);
-    int request(const QString &method,const QJsonObject &extra={},bool workspaceEdit=false);
+    bool request(const QString &method,const QJsonObject &extra={},bool workspaceEdit=false,bool canRetry=true);
+    void resumeSemanticAction();
     void receive(int id,const QString &method,const QString &path,int version,const QJsonValue &value);
     void refreshOutline();
     void scheduleOutlineRefresh();
@@ -52,8 +61,14 @@ private:
     QPointer<RustOutlineModel> mOutlineModel;
     std::function<Editor *(const QString &)> mOpen;
     QTimer mRefresh;
+    QTimer mSemanticDeadline;
+    QElapsedTimer mSemanticAge;
+    int mSemanticDelay=1000;
+    Pending mDeferredAction;
+    quint64 mAction=0;
     QHash<int,Pending> mPending;
-    QHash<QString,QString> mSnapshot;
+    struct ViewState { QSet<QString> expanded; QString selected; };
+    QHash<QString,ViewState> mOutlineViews;
     bool mApplyingEdits=false;
     int mOutlineRetries=0;
 };

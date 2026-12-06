@@ -112,7 +112,9 @@ def main():
             results.append(dict(name=name,passed=False,error=str(error),seconds=time.monotonic()-start))
             return False,b''
     headless=os.environ.copy();headless['QT_QPA_PLATFORM']='offscreen'
-    run('functional',[args.ctest,'--test-dir',build,'--output-on-failure','--timeout','120','--output-junit',report/'functional.xml'],headless,600)
+    # CTest owns each case and its configured TIMEOUT. The fallback covers only
+    # cases without one; a serial run can legitimately take many times longer.
+    run('functional',[args.ctest,'--test-dir',build,'--output-on-failure','--timeout','120','--output-junit',report/'functional.xml'],headless,None)
     suffix='.exe' if os.name=='nt' else ''
     if args.benchmark:
         ok,data=run('editing-performance',[build/'libs/qsynedit'/('benchmark-qsynedit'+suffix),'--lines','3000,30000,100000','--samples','5','--edits','40'],headless,180)

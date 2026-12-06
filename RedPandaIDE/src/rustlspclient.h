@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QHash>
+#include <QSet>
 #include <QElapsedTimer>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -34,7 +35,9 @@ public:
     void setSuspended(bool suspended);
     bool ready() const { return mReady; }
     bool analysisReady()const{return mReady&&mQuiescent;}
+    bool indexing()const{return mReady&&mStatusReported&&!mQuiescent;}
     int version(const QString &path) const;
+    QString documentText(const QString &path) const;
     static QString uri(const QString &path);
 signals:
     void status(const QString &text);
@@ -43,7 +46,13 @@ signals:
     void result(int id,const QString &method,const QString &path,int version,const QJsonValue &value);
     void diagnostics(const QString &path,int version,const QJsonArray &items);
 private:
-    struct Document { QString path,text; int version=1,sentVersion=-1; };
+    struct Document {
+        QString path,text;
+        int version=1,sentVersion=-1;
+        bool edited=false;
+        int savedVersion=-1;
+        QString savedText;
+    };
     struct Request { QString method,path; int version=0; qint64 deadline=0; };
     void ensureStarted();
     void startServer();
@@ -56,6 +65,8 @@ private:
     int request(const QString &method,const QJsonObject &params,const QString &path={},int timeout=10000);
     void flushDocuments();
     bool flushDocument(const QString &key);
+    bool openSysrootSources();
+    bool synchronizeConfiguration();
     void updateConfiguration();
     QJsonObject configuration() const;
     void failed(const QString &reason);
@@ -67,6 +78,7 @@ private:
     QProcess mProcess,mProbe;
     QTimer mWatchdog,mRestart,mFlush,mConfiguration,mParse,mIdle;
     QHash<QString,Document> mDocuments;
+    QSet<QString> mOpenSysroot;
     QHash<int,Request> mRequests;
     QElapsedTimer mClock,mFailuresWindow;
     QByteArray mInput,mProbeOutput;
@@ -78,6 +90,7 @@ private:
     qint64 mExpected=-1,mProbeDeadline=0;
     bool mReady=false,mStarting=false,mStopping=false,mRecovering=false;
     bool mQuiescent=false;
+    bool mStatusReported=false;
     bool mSuspended=false;
 #ifdef Q_OS_WIN
     HANDLE mJob=nullptr;

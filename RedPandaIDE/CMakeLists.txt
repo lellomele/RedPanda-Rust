@@ -15,6 +15,7 @@ if(REDPANDA_UI_CHECKS)
     target_sources(RedPandaIDE PRIVATE src/rustuichecks.cpp)
     set_source_files_properties(src/main.cpp src/rustuichecks.cpp PROPERTIES
         COMPILE_DEFINITIONS "REDPANDA_UI_CHECKS=1;RUST_TEST_DATA_DIR=\"${CMAKE_SOURCE_DIR}/test/data\"")
+    set_source_files_properties(src/sessionrecovery.cpp PROPERTIES COMPILE_DEFINITIONS REDPANDA_UI_CHECKS=1)
 endif()
 
 target_qt_plain_cpp(RedPandaIDE

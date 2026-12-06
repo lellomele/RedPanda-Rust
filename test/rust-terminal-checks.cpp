@@ -6,6 +6,7 @@
 #include <QProcess>
 #include "rustterminal.h"
 #include "rusttools.h"
+#include "rust-toolchain-fixture.h"
 #include "processjob.h"
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -35,8 +36,7 @@ fn main(){
  io::stdin().read_line(&mut text).unwrap();
  println!("INPUT {}",text.trim());
 })RS");file.close();
-        QProcess compiler;compiler.start(RustTools::detectedPath("rustc"),{"--edition","2024",source,"-o",mProgram});
-        QVERIFY(compiler.waitForFinished(30000));QCOMPARE(compiler.exitCode(),0);
+        QVERIFY(RustTest::compileFixture(RustTools::detectedPath("rustc"),{"--edition","2024",source,"-o",mProgram}));
     }
     void unicodeArgumentsEnvironmentAndInput(){
         RustTerminal terminal;QSignalSpy started(&terminal,&RustTerminal::started),done(&terminal,&RustTerminal::finished),errors(&terminal,&RustTerminal::error);

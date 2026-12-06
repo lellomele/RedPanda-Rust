@@ -93,8 +93,8 @@ if (${QT_VERSION_MAJOR} LESS 6)
 endif()
 
 # read version from "version.json"
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/version.json")
 file(READ version.json VERSION_JSON)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS version.json)
 string(JSON APP_VERSION_MAJOR GET ${VERSION_JSON} major)
 string(JSON APP_VERSION_MINOR GET ${VERSION_JSON} minor)
 string(JSON APP_VERSION_PATCH GET ${VERSION_JSON} patch)
@@ -325,19 +325,19 @@ set(FORK_DOCUMENTATION_FILES
     docs/TESTING.md docs/TEST_IT.md)
 if(${FILESYSTEM_LAYOUT} STREQUAL "hierarchy")
     install(
-        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt
+        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt ATTRIBUTIONS.md
         DESTINATION share/doc/${APP_NAME})
     install(FILES ${FORK_DOCUMENTATION_FILES} DESTINATION share/doc/${APP_NAME}/docs)
     install(DIRECTORY docs/assets DESTINATION share/doc/${APP_NAME}/docs)
 elseif(${FILESYSTEM_LAYOUT} STREQUAL "flat")
     install(
-        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt
+        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt ATTRIBUTIONS.md
         DESTINATION .)
     install(FILES ${FORK_DOCUMENTATION_FILES} DESTINATION docs)
     install(DIRECTORY docs/assets DESTINATION docs)
 elseif(${FILESYSTEM_LAYOUT} STREQUAL "bundle")
     install(
-        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt
+        FILES README.md README.it.md NEWS.md LICENSE FORK_NOTICE.txt ATTRIBUTIONS.md
         DESTINATION RedPandaIDE.app/Contents/Resources/doc)
     install(FILES ${FORK_DOCUMENTATION_FILES} DESTINATION RedPandaIDE.app/Contents/Resources/doc/docs)
     install(DIRECTORY docs/assets DESTINATION RedPandaIDE.app/Contents/Resources/doc/docs)
@@ -482,6 +482,13 @@ if(BUILD_TESTING)
         set_tests_properties(test-rust-${RUST_CHECK} PROPERTIES TIMEOUT 180 LABELS "rust;functional" ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         add_dependencies(all-test-targets rust-${RUST_CHECK}-checks)
     endforeach()
+    # These groups launch multiple real compiler, linker and debugger processes.
+    set_tests_properties(test-rust-workflow PROPERTIES TIMEOUT 900)
+    set_tests_properties(test-rust-project PROPERTIES TIMEOUT 720)
+    set_tests_properties(test-rust-debug PROPERTIES TIMEOUT 600)
+    set_tests_properties(test-rust-terminal PROPERTIES TIMEOUT 240)
+    # Two semantic projects can each require startup and full standard-library indexing.
+    set_tests_properties(test-rust-lsp PROPERTIES TIMEOUT 840)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME test-stabilization-report

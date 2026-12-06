@@ -19,6 +19,7 @@ class GitManager : public QObject
 public:
 
     explicit GitManager(QObject *parent = nullptr);
+    GitManager(const QString &gitPath, const QString &appDir, const QString &helperDir);
 
     bool createRepository(const QString& folder, QString &output);
     bool hasRepository(const QString& folder, QString& currentBranch);
@@ -106,6 +107,7 @@ private:
     QStringList pathLines(const QString &output);
 private:
     QMutex mOperationMutex;
+    QString mQueryGitPath, mQueryAppDir, mQueryHelperDir;
 };
 
 #endif // GITMANAGER_H

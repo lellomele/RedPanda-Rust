@@ -33,7 +33,7 @@ int fakeServer(){
     QHash<QString,int> versions;
     QHash<QString,QString> documents;
     QSet<QString> cancelledOutline;
-    bool delayedOutline=false;
+    bool delayedOutline=false,firstMacro=true;
     for(;;){
         char line[8192];int length=-1;
         while(std::fgets(line,sizeof(line),stdin)){
@@ -83,7 +83,25 @@ int fakeServer(){
                 symbols.append(QJsonObject{{"name",match.captured(1)},{"kind",12},{"range",range},{"selectionRange",range}});
             }
             frame({{"id",message.value("id")},{"result",symbols}});
+        }else if(mode=="outline-overlap"&&method=="textDocument/rename"){
+            frame({{"id",message.value("id")},{"result",QJsonValue::Null}});
+            frame({{"method","experimental/serverStatus"},{"params",QJsonObject{{"quiescent",false},{"health","ok"}}}});
+        }else if(mode=="outline-overlap"&&method=="rust-analyzer/expandMacro"){
+            const QJsonValue reply=firstMacro?QJsonValue(QJsonValue::Null):QJsonValue(QJsonObject{{"name","fixture!"},{"expansion","42"}});
+            firstMacro=false;frame({{"id",message.value("id")},{"result",reply}});
         }else if(method=="textDocument/completion"){
+            if(mode=="completion-index-race"){
+                static bool first=true;
+                if(first){
+                    first=false;
+                    for(const bool idle:{false,true})
+                        frame({{"method","experimental/serverStatus"},{"params",QJsonObject{{"quiescent",idle},{"health","ok"}}}});
+                    frame({{"id",message.value("id")},{"result",QJsonValue::Null}});
+                }else{
+                    frame({{"id",message.value("id")},{"result",QJsonArray{QJsonObject{{"label","semantic_answer()"},{"insertText","semantic_answer()"}}}}});
+                }
+                continue;
+            }
             if(mode=="delay")QThread::msleep(500);
             frame({{"id",message.value("id")},{"result",QJsonArray{QJsonObject{{"label",QString::fromUtf8("città_🦀")},{"insertText","completed"}}}}},true);
         }else if(method=="textDocument/hover"){
@@ -107,10 +125,14 @@ private slots:
         QVERIFY(mTemp.isValid());mFile=mTemp.filePath("file con accenti.rs");mLog=mTemp.filePath("traffic.jsonl");
         QVERIFY(put(mFile,"fn main() {}\n"));QFile::remove(mLog);
         RustTools::setSettingsFile(mTemp.filePath("settings.ini"));QString error;
-        QVERIFY2(RustTools::save({{"rust-analyzer",QCoreApplication::applicationFilePath()}},"2024",error),qPrintable(error));
+        const QString mock=QCoreApplication::applicationFilePath();
+        QVERIFY2(RustTools::save({{"rustc",mock},{"rust-analyzer",mock}},"2024",error),qPrintable(error));
+        const auto sysroot=mTemp.filePath(QStringLiteral("toolchain-")+QString::fromLatin1(QTest::currentTestFunction()));
+        QVERIFY(QDir().mkpath(sysroot));
+        qputenv("REDPANDA_FAKE_SYSROOT",sysroot.toUtf8());
         qputenv("REDPANDA_FAKE_LSP","1");qputenv("REDPANDA_FAKE_LSP_LOG",mLog.toUtf8());qunsetenv("REDPANDA_FAKE_LSP_MODE");
     }
-    void cleanup(){RustTools::setSettingsFile({});qunsetenv("REDPANDA_FAKE_LSP");qunsetenv("REDPANDA_FAKE_LSP_LOG");qunsetenv("REDPANDA_FAKE_LSP_MODE");}
+    void cleanup(){RustTools::setSettingsFile({});qunsetenv("REDPANDA_FAKE_SYSROOT");qunsetenv("REDPANDA_FAKE_LSP");qunsetenv("REDPANDA_FAKE_LSP_LOG");qunsetenv("REDPANDA_FAKE_LSP_MODE");}
     void fragmentedFramesAndUtf16(){
         RustLspClient client;QSignalSpy result(&client,&RustLspClient::result),diagnostics(&client,&RustLspClient::diagnostics);
         QCOMPARE(client.updateDocument(mFile,QString::fromUtf8("fn città_🦀() {}\n")),1);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
@@ -141,17 +163,88 @@ private slots:
         QCOMPARE(results.first()[4].value<QJsonValue>().toArray().first().toObject().value("name").toString(),QString("unsaved_edit"));
         QFile disk(mFile);QVERIFY(disk.open(QIODevice::ReadOnly));QCOMPARE(disk.readAll(),QByteArray("fn main() {}\n"));QVERIFY(!client.analysisReady());
     }
+    void configurationPrecedesFirstCompletionInNewDocument(){
+        RustLspClient client;
+        client.updateDocument(mFile,"fn a() {}");
+        QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+        const auto second=mTemp.filePath("standalone-second.rs");
+        QVERIFY(put(second,"fn b() {}"));
+        QVERIFY(client.updateDocument(second,"fn b() {}")>0);
+        const auto id=client.requestAt("textDocument/completion",second,0,4);
+        QVERIFY(id>0);
+        QTRY_VERIFY_WITH_TIMEOUT([&]{
+            bool configured=false;
+            for(const auto &message:traffic(mLog)){
+                if(message.value("method")=="workspace/didChangeConfiguration"&&
+                   QJsonDocument(message).toJson(QJsonDocument::Compact).contains("standalone-second.rs"))configured=true;
+                if(message.value("method")=="textDocument/completion"&&message.value("id").toInt()==id)return configured;
+            }
+            return false;
+        }(),10000);
+    }
+#ifdef Q_OS_WIN
+    void sysrootOwnershipAndUtf8(){
+        const auto lib=QDir(qEnvironmentVariable("REDPANDA_FAKE_SYSROOT")).filePath("lib/rustlib/src/rust/library");
+        for(const auto &name:QStringList{"std","core","alloc"})QVERIFY(QDir().mkpath(lib+"/"+name+"/src"));
+        const auto standard=lib+"/std/src/lib.rs",bad=lib+"/core/src/lib.rs",big=lib+"/alloc/src/lib.rs";
+        QVERIFY(put(standard,"pub fn standard() {}\n"));QVERIFY(put(bad,QByteArray("\xff",1)));QVERIFY(put(big,QByteArray(256*1024+1,'x')));
+        RustLspClient client;client.updateDocument(mFile,"fn main() {}");QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+        const auto count=[&](const QString &file,const QString &method){
+            int n=0;for(const auto &message:traffic(mLog))
+                if(message.value("method")==method&&message.value("params").toObject().value("textDocument").toObject().value("uri")==RustLspClient::uri(file))++n;
+            return n;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(count(standard,"textDocument/didOpen"),1,6000);
+        QCOMPARE(count(bad,"textDocument/didOpen"),0);QCOMPARE(count(big,"textDocument/didOpen"),0);
+        client.updateDocument(standard,"// editor revision\n");QVERIFY(client.synchronizeAll());
+        QTRY_COMPARE_WITH_TIMEOUT(count(standard,"textDocument/didChange"),1,6000);
+        QCOMPARE(count(standard,"textDocument/didOpen"),1);
+        client.closeDocument(standard);QTRY_COMPARE_WITH_TIMEOUT(count(standard,"textDocument/didClose"),1,6000);
+        client.restart();QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+        QTRY_COMPARE_WITH_TIMEOUT(count(standard,"textDocument/didOpen"),2,6000);
+    }
+#endif
+    void savedRevisionPrecedesSaveAndLaterUnsavedText(){
+        RustLspClient client;
+        const QString saved="fn saved() {}\n",unsaved="fn editing() {}\n";
+        const int first=client.updateDocument(mFile,saved);
+        QVERIFY(first>0);
+        client.savedDocument(mFile);
+        const int next=client.updateDocument(mFile,unsaved);
+        QVERIFY(next>first);
+        auto events=[&]{
+            QStringList result;
+            for(const auto &msg:traffic(mLog)){
+                const auto params=msg.value("params").toObject();
+                const auto doc=params.value("textDocument").toObject();
+                if(doc.value("uri")!=RustLspClient::uri(mFile))continue;
+                const auto method=msg.value("method").toString();
+                if(method=="textDocument/didOpen")result.append(doc.value("text").toString());
+                if(method=="textDocument/didSave")result.append("didSave");
+                if(method=="textDocument/didChange")result.append(params.value("contentChanges").toArray().first().toObject().value("text").toString());
+            }
+            return result;
+        };
+        const QStringList expected{saved,"didSave",unsaved};
+        QTRY_COMPARE_WITH_TIMEOUT(events(),expected,15000);
+        QCOMPARE(client.documentText(mFile),unsaved);
+    }
     void indexingFinishedOnlyOnTransition(){
         qputenv("REDPANDA_FAKE_LSP_MODE","status");RustLspClient client;QSignalSpy finished(&client,&RustLspClient::indexingFinished);
-        QVERIFY(client.updateDocument(mFile,"fn main() {}")>0);QTRY_VERIFY_WITH_TIMEOUT(client.analysisReady(),15000);
+        QVERIFY(client.updateDocument(mFile,"fn main() {}")>0);
+        QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.analysisReady(),5000);
         QCOMPARE(finished.count(),1);QTest::qWait(100);QCOMPARE(finished.count(),1);
     }
     void restartFromIndexingFinished(){
         qputenv("REDPANDA_FAKE_LSP_MODE","status");RustLspClient client;int callbacks=0;
+        int handshakes=0;connect(&client,&RustLspClient::readyChanged,this,[&](bool ready){if(ready)++handshakes;});
         connect(&client,&RustLspClient::indexingFinished,this,[&]{if(++callbacks==1){client.closeDocument(mFile);client.restart();}});
-        QVERIFY(client.updateDocument(mFile,"fn main() {}")>0);QTRY_VERIFY_WITH_TIMEOUT(callbacks==1,15000);
+        QVERIFY(client.updateDocument(mFile,"fn main() {}")>0);QTRY_COMPARE_WITH_TIMEOUT(handshakes,1,15000);
+        QTRY_COMPARE_WITH_TIMEOUT(callbacks,1,5000);
         QCOMPARE(client.version(mFile),0);QVERIFY(!client.ready());
-        QVERIFY(client.updateDocument(mFile,"fn recovered() {}")>0);QTRY_VERIFY_WITH_TIMEOUT(client.analysisReady(),15000);QCOMPARE(callbacks,2);
+        QVERIFY(client.updateDocument(mFile,"fn recovered() {}")>0);QTRY_COMPARE_WITH_TIMEOUT(handshakes,2,15000);
+        QTRY_VERIFY_WITH_TIMEOUT(client.analysisReady(),5000);QCOMPARE(callbacks,2);
     }
     void closeDuringStartupAndReopen(){
         RustLspClient client;client.updateDocument(mFile,"fn main() {}\n");client.closeDocument(mFile);
@@ -206,45 +299,85 @@ private slots:
         QVERIFY(client.updateDocument(mFile,"fn main() {}")>0);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),15000);
     }
     void realRustAnalyzer(){
-        qunsetenv("REDPANDA_FAKE_LSP");QString error;QVERIFY(RustTools::save({},"2024",error));
+        qunsetenv("REDPANDA_FAKE_LSP");qunsetenv("REDPANDA_FAKE_SYSROOT");QString error;QVERIFY(RustTools::save({},"2024",error));
         RustLspClient client;QSignalSpy result(&client,&RustLspClient::result);
         const QString text="fn answer() -> i32 { 42 }\nfn main(){ let value = answer(); println!(\"{}\", value); }\n";
-        client.updateDocument(mFile,text);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),30000);
-        // Wait for project indexing, retrying a read-only semantic request.
-        bool found=false;QElapsedTimer timer;timer.start();
-        while(!found&&timer.elapsed()<45000){
-            result.clear();client.requestAt("textDocument/hover",mFile,1,17);
+        client.updateDocument(mFile,text);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),120000);
+        bool found=false;int pending=0;QElapsedTimer timer;timer.start();
+        while(!found&&timer.elapsed()<240000){
+            if(!pending)pending=client.requestAt("textDocument/hover",mFile,1,17);
             QTest::qWait(500);
-            for(const auto &entry:result)if(entry[4].value<QJsonValue>().toObject().value("contents").toObject().value("value").toString().contains("i32"))found=true;
+            while(!result.isEmpty()){
+                const auto entry=result.takeFirst();
+                if(entry[0].toInt()!=pending)continue;
+                pending=0;
+                const auto hover=entry[4].value<QJsonValue>().toObject().value("contents").toObject().value("value").toString();
+                if(hover.contains("i32"))found=true;
+            }
         }
         QVERIFY2(found,"rust-analyzer did not return semantic information for the standalone file");
     }
     void realReferencesRenameOutlineSignaturesAndMacros(){
-        qunsetenv("REDPANDA_FAKE_LSP");QString error;QVERIFY(RustTools::save({},"2024",error));
+        qunsetenv("REDPANDA_FAKE_LSP");qunsetenv("REDPANDA_FAKE_SYSROOT");QString error;QVERIFY(RustTools::save({},"2024",error));
         const auto root=mTemp.filePath("navigation-project");QDir().mkpath(root+"/src");
         QVERIFY(put(root+"/Cargo.toml","[package]\nname=\"navigation_checks\"\nversion=\"0.1.0\"\nedition=\"2024\"\n"));
         const auto main=root+"/src/main.rs",helper=root+"/src/helpers.rs";
-        const QString mainText="mod helpers;\nuse helpers::answer;\nfn add(a:i32,b:i32)->i32 {a+b}\nfn main(){\n let value = answer();\n let result = add(value, 1);\n println!(\"{}\", result);\n}\n";
+        const QString mainText="mod helpers;\nuse helpers::answer;\nfn add(a:i32,b:i32)->i32 {a+b}\nfn main(){\n let value = answer();\n let result = add(value, 1);\n println!(\"{}\", result);\n}\nmacro_rules! identity { ($v:expr) => { $v } }\nfn local(){let n=identity!(1); }\n";
         const QString helperText="pub fn answer()->i32 {41}\n";QVERIFY(put(main,mainText.toUtf8()));QVERIFY(put(helper,helperText.toUtf8()));
-        RustLspClient client;QSignalSpy results(&client,&RustLspClient::result);client.updateDocument(main,mainText);client.updateDocument(helper,helperText);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),30000);
-        const auto query=[&](const QString &method,const QString &file,int line,int character,const QJsonObject &extra,const std::function<bool(const QJsonValue &)> &valid){
-            QElapsedTimer deadline;deadline.start();QJsonValue found;
-            while(deadline.elapsed()<45000){
-                results.clear();const auto id=file.isEmpty()?client.requestWorkspace(method,extra):method=="textDocument/documentSymbol"?client.requestDocument(method,file,extra):client.requestAt(method,file,line,character,extra);
-                QElapsedTimer wait;wait.start();while(wait.elapsed()<700){QTest::qWait(20);for(const auto &entry:results)if(entry[0].toInt()==id&&valid(entry[4].value<QJsonValue>())){found=entry[4].value<QJsonValue>();return found;}}
-            }
-            return found;
+        RustLspClient client;client.updateDocument(main,mainText);client.updateDocument(helper,helperText);QTRY_VERIFY_WITH_TIMEOUT(client.ready(),120000);
+        struct Check {
+            QString method,file;int line,column;QJsonObject extra;
+            std::function<bool(const QJsonValue &)> accepts;
+            int id=0;
+            qint64 finished=-1,nextAttempt=0;
         };
-        const auto references=query("textDocument/references",helper,0,9,{{"context",QJsonObject{{"includeDeclaration",true}}}},[](const QJsonValue &value){return value.toArray().size()>=3;});QVERIFY(references.toArray().size()>=3);
-        const auto renamed=query("textDocument/rename",helper,0,9,{{"newName","renamed_answer"}},[](const QJsonValue &value){const auto object=value.toObject();return object.contains("changes")||object.contains("documentChanges");});QVERIFY(renamed.isObject());
-        const auto symbols=query("textDocument/documentSymbol",main,0,0,{},[](const QJsonValue &value){return !value.toArray().isEmpty();});QVERIFY(!symbols.toArray().isEmpty());
-        const auto workspace=query("workspace/symbol",{},0,0,{{"query","answer"}},[](const QJsonValue &value){return !value.toArray().isEmpty();});QVERIFY(!workspace.toArray().isEmpty());
-        const auto signature=query("textDocument/signatureHelp",main,5,18,{},[](const QJsonValue &value){return !value.toObject().value("signatures").toArray().isEmpty();});QVERIFY(!signature.toObject().value("signatures").toArray().isEmpty());
-        const auto expansion=query("rust-analyzer/expandMacro",main,6,4,{},[](const QJsonValue &value){return !value.toObject().value("expansion").toString().isEmpty();});QVERIFY(!expansion.toObject().value("expansion").toString().isEmpty());
+        const auto array=[](const QJsonValue &v){return !v.toArray().isEmpty();};
+        QVector<Check> checks{
+            {"textDocument/references",helper,0,9,{{"context",QJsonObject{{"includeDeclaration",true}}}},[](const QJsonValue &v){return v.toArray().size()>=3;}},
+            {"textDocument/rename",helper,0,9,{{"newName","renamed_answer"}},[](const QJsonValue &v){const auto obj=v.toObject();return obj.value("changes").toObject().size()==2||obj.value("documentChanges").toArray().size()==2;}},
+            {"textDocument/documentSymbol",main,0,0,{},array},
+            {"workspace/symbol",{},0,0,{{"query","answer"}},array},
+            {"textDocument/signatureHelp",main,5,18,{},[](const QJsonValue &v){return !v.toObject().value("signatures").toArray().isEmpty();}},
+            {"rust-analyzer/expandMacro",main,6,4,{},[](const QJsonValue &v){const auto obj=v.toObject();return obj.value("name")=="println!"&&obj.value("expansion").toString().contains("result");}},
+            {"rust-analyzer/expandMacro",main,9,20,{},[](const QJsonValue &v){const auto obj=v.toObject();return obj.value("name")=="identity!"&&obj.value("expansion").toString().trimmed()=="1";}},
+        };
+        QElapsedTimer clock;clock.start();
+        // Track the exact request until it answers or the client's watchdog expires.
+        // Each capability is measured independently against the same cold workspace.
+        const auto connection=connect(&client,&RustLspClient::result,this,[&](int id,const QString &,const QString &,int,const QJsonValue &value){
+            for(auto &check:checks)if(check.id==id){
+                check.id=0;
+                if(check.accepts(value))check.finished=clock.elapsed();
+                else check.nextAttempt=clock.elapsed()+4000;
+                break;
+            }
+        });
+        while(clock.elapsed()<360000){
+            bool pending=false;
+            for(auto &check:checks){
+                if(check.finished>=0)continue;
+                pending=true;if(check.id||clock.elapsed()<check.nextAttempt)continue;
+                if(check.file.isEmpty())check.id=client.requestWorkspace(check.method,check.extra);
+                else if(check.method=="textDocument/documentSymbol")check.id=client.requestDocument(check.method,check.file);
+                else check.id=client.requestAt(check.method,check.file,check.line,check.column,check.extra);
+            }
+            if(!pending)break;
+            QTest::qWait(750);
+        }
+        disconnect(connection);
+        for(const auto &check:checks){
+            const auto description=QString("%1 line %2").arg(check.method).arg(check.line+1);
+            qInfo().noquote()<<description<<"milliseconds after ready"<<check.finished;
+            QTest::qVerify(check.finished>=0,qPrintable(description),"Missing semantic result within cold-start budget",__FILE__,__LINE__);
+        }
     }
 };
 int main(int argc,char **argv){
     QCoreApplication app(argc,argv);
+    if(app.arguments().value(1)=="--print"&&qEnvironmentVariableIsSet("REDPANDA_FAKE_SYSROOT")){
+        if(app.arguments().mid(1)!=QStringList{"--print","sysroot","--print","cfg"})return 2;
+        const auto path=qgetenv("REDPANDA_FAKE_SYSROOT");std::fwrite(path.constData(),1,path.size(),stdout);std::fputs("\nwindows\n",stdout);return 0;
+    }
     if(qEnvironmentVariable("REDPANDA_FAKE_LSP")=="1")return fakeServer();
     RustLspChecks checks;return QTest::qExec(&checks,argc,argv);
 }

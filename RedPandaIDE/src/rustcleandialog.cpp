@@ -47,7 +47,8 @@ void RustCleanDialog::protectOpenedFiles(){
 void RustCleanDialog::readMetadata(){
     const auto cargo=RustTools::effectivePath("cargo");if(cargo.isEmpty()||!mJob.protect(mProcess)){mStatus->setText(tr("Cargo non disponibile. Nessun file rimosso."));return;}
     auto env=RustProjectOptions::load(mRoot).processEnvironment();env.insert("PATH",QFileInfo(cargo).absolutePath()+QDir::listSeparator()+env.value("PATH"));mProcess.setProcessEnvironment(env);mProcess.setWorkingDirectory(mRoot);
-    mProcess.start(cargo,{"metadata","--no-deps","--format-version=1","--manifest-path",QDir(mRoot).filePath("Cargo.toml")});mDeadline.start(15000);
+    mDeadline.start(120000);
+    mProcess.start(cargo,{"metadata","--no-deps","--format-version=1","--manifest-path",QDir(mRoot).filePath("Cargo.toml")});
 }
 void RustCleanDialog::inspect(){
     mStatus->setText(tr("Verifica degli artefatti in %1…").arg(mTarget));auto watcher=new QFutureWatcher<RustClean::Plan>(this);

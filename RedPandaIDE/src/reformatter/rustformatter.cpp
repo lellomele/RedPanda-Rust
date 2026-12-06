@@ -23,7 +23,7 @@ QString edition(const toml::node_view<const toml::node> &value,QString &error){
     return result;
 }
 }
-RustFormatter::RustFormatter(QString tool,QString file,QString edition,std::function<bool()> current,int timeout):mTool(std::move(tool)),mFile(std::move(file)),mEdition(std::move(edition)),mCurrent(std::move(current)),mTimeout(qBound(50,timeout,10000)){}
+RustFormatter::RustFormatter(QString tool,QString file,QString edition,std::function<bool()> current,int timeout):mTool(std::move(tool)),mFile(std::move(file)),mEdition(std::move(edition)),mCurrent(std::move(current)),mTimeout(qBound(50,timeout,DefaultTimeoutMs)){}
 QString RustFormatter::editionForFile(const QString &file,const QString &fallback,QString &error){
     error.clear();QDir folder(QFileInfo(file).absolutePath());QString cargo;
     do{const auto path=folder.filePath("Cargo.toml");if(QFileInfo(path).isFile()){cargo=path;break;}}while(folder.cdUp());
@@ -48,6 +48,13 @@ QString RustFormatter::refomat(const QString &content,QString &error,bool &ok){
     ProcessJob job;QProcess process;if(!job.protect(process)){error=tr("Impossibile proteggere il processo rustfmt.");return {};}
     QEventLoop loop;QTimer deadline;deadline.setSingleShot(true);QByteArray output,diagnostics;bool done=false,failed=false;
     const auto stop=[&](const QString &message){if(error.isEmpty())error=message;failed=true;job.terminate();process.kill();loop.quit();};
+    QTimer documentCheck;
+    if (mCurrent) {
+        QObject::connect(&documentCheck, &QTimer::timeout, &loop, [&] {
+            if (!mCurrent()) stop(tr("Documento cambiato durante la formattazione; risultato ignorato."));
+        });
+        documentCheck.start(200);
+    }
     QObject::connect(&deadline,&QTimer::timeout,&loop,[&]{stop(tr("Formattazione Rust scaduta; testo conservato."));});
     QObject::connect(&process,&QProcess::readyReadStandardOutput,&loop,[&]{const auto bytes=process.readAllStandardOutput();if(bytes.size()>8*1024*1024-output.size())stop(tr("Output rustfmt oltre 8 MiB."));else output+=bytes;});
     QObject::connect(&process,&QProcess::readyReadStandardError,&loop,[&]{const auto bytes=process.readAllStandardError();if(bytes.size()>65536-diagnostics.size())stop(tr("Diagnostica rustfmt oltre 64 KiB."));else diagnostics+=bytes;});

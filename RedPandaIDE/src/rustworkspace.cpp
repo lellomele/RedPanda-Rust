@@ -17,7 +17,13 @@ RustWorkspace::RustWorkspace(QObject *parent):QObject(parent){
     mProcess.setProcessChannelMode(QProcess::MergedChannels);
     mStartTimer.setSingleShot(true);mStartTimer.setInterval(15000);
     mFinishTimer.setSingleShot(true);mFinishTimer.setInterval(2000);
-    connect(&mStartTimer,&QTimer::timeout,this,[this]{emit output(tr("Avvio del processo scaduto.\n"));stop();});
+    connect(&mStartTimer,&QTimer::timeout,this,[this]{
+        if(mProcess.state()!=QProcess::Starting)return;
+        const QPointer<RustWorkspace> self(this);
+        const auto generation=mGeneration;
+        emit output(tr("Avvio del processo scaduto.\n"));
+        if(self&&generation==mGeneration&&mProcess.state()==QProcess::Starting)stop();
+    });
     connect(&mFinishTimer,&QTimer::timeout,&mProcess,&QProcess::kill);
     connect(&mProcess,&QProcess::started,this,[this]{mStartTimer.stop();emit busyChanged(true);});
     connect(&mProcess,&QProcess::readyReadStandardOutput,this,&RustWorkspace::drain);
@@ -131,16 +137,21 @@ bool RustWorkspace::launch(const QString &program,const QStringList &args,bool d
     environment.insert("CARGO_TERM_COLOR","never");environment.insert("RUST_BACKTRACE","1");
     if(mCommand=="debug-build"||mCommand=="debug-test"){environment.insert("CARGO_PROFILE_RELEASE_DEBUG","2");environment.insert("CARGO_PROFILE_DEV_DEBUG","2");}
     const auto rustc=findTool("rustc");if(!rustc.isEmpty())environment.insert("RUSTC",rustc);
+    if(mCommand=="fmt"&&!mExecuting){
+        const auto formatter=RustTools::configuredPath("rustfmt");
+        if(!formatter.isEmpty())environment.insert("RUSTFMT",formatter);
+    }
     mProcess.setProcessEnvironment(environment);mProcess.setWorkingDirectory(mExecuting?mOptions.runDirectory(mRoot):mRoot);
     const QPointer<RustWorkspace> self(this);const auto generation=mGeneration;
     emit output(QFileInfo(program).fileName()+" "+args.join(' ')+"\n");
     if(!self||generation!=mGeneration)return false;
     if(mCancelled){releaseJob();return false;}
+    // Both started and FailedToStart can arrive inside start() on Windows.
+    mStartTimer.start();
     mProcess.start(program,args);if(!self||generation!=mGeneration)return false;
-    // QProcess may report FailedToStart synchronously. The accepted operation
-    // has already emitted finished(-1); do not arm its startup watchdog.
     if(mProcess.state()==QProcess::NotRunning)return true;
-    mStartTimer.start();emit busyChanged(true);return self&&generation==mGeneration;
+    if(mProcess.state()==QProcess::Starting)emit busyChanged(true);
+    return self&&generation==mGeneration;
 }
 bool RustWorkspace::startFile(const QString &file,const QString &command){
     if(busy()||mPreparing||mCompleting)return false;

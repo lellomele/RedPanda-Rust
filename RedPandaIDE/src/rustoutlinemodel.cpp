@@ -149,12 +149,21 @@ bool RustOutlineModel::setSymbols(const QJsonArray &symbols,const QString &file,
             }
             // Join only unambiguous, simple inherent impls in the same scope.
             // Generic and trait impls retain their explicit Rust grouping.
-            const auto children=parent->children;
-            for(auto impl:children)if(impl->kind==19&&!impl->trait&&impl->name.startsWith("impl ")){
-                const auto type=impl->name.mid(5);Node *target=nullptr;int matches=0;
-                for(auto sibling:children)if((sibling->kind==23||sibling->kind==5||sibling->kind==10)&&sibling->name==type){target=sibling;++matches;}
-                if(matches==1){for(auto member:impl->children){member->parent=target;target->children.append(member);}impl->children.clear();parent->children.removeOne(impl);impl->visible=false;next->ids.remove(impl->id);}
+            QHash<QString,Node *> types;
+            for(auto child:parent->children){
+                if(child->kind!=23&&child->kind!=5&&child->kind!=10)continue;
+                auto it=types.find(child->name);
+                if(it==types.end())types.insert(child->name,child);
+                else it.value()=nullptr; // Ambiguous declarations retain their separate impl.
             }
+            parent->children.removeIf([&](Node *impl){
+                if(impl->kind!=19||impl->trait||!impl->name.startsWith("impl "))return false;
+                auto target=types.value(impl->name.mid(5));
+                if(!target)return false;
+                for(auto member:impl->children){member->parent=target;target->children.append(member);}
+                impl->children.clear();impl->visible=false;next->ids.remove(impl->id);
+                return true;
+            });
             return true;
         };
         if(!build(symbols,&next->root,0)){finish();return false;}

@@ -16,6 +16,7 @@
  */
 #include "editormanager.h"
 #include "editor.h"
+#include <qsynedit/document.h>
 #include <QMessageBox>
 #include <QVariant>
 #include "mainwindow.h"
@@ -554,8 +555,14 @@ PCppParser EditorManager::createParserForEditor(Editor *editor)
 std::unique_ptr<BaseReformatter> EditorManager::createReformatterForEditor(Editor *editor)
 {
     if(editor&&editor->fileType()==FileType::RustSource){
-        const QPointer<Editor> guard(editor);const auto file=editor->filename(),before=editor->text();
-        return std::make_unique<RustFormatter>(RustTools::effectivePath("rustfmt"),file,RustTools::edition(),[guard,file,before]{return guard&&!guard->removing()&&!guard->readOnly()&&guard->filename()==file&&guard->text()==before;});
+        const QPointer<Editor> guard(editor);
+        const auto file = editor->filename();
+        const auto changed = std::make_shared<bool>(false);
+        auto formatter = std::make_unique<RustFormatter>(RustTools::effectivePath("rustfmt"), file, RustTools::edition(), [guard,file,changed] {
+            return !*changed && guard && !guard->removing() && !guard->readOnly() && guard->filename() == file;
+        });
+        connect(editor->document().get(), &QSynedit::Document::changed, formatter.get(), [changed]{ *changed = true; });
+        return formatter;
     }
     const QString &astyle = pSettings->environment().AStylePath();
     QStringList args = pSettings->codeFormatter().getArguments();
@@ -586,7 +593,7 @@ Editor* EditorManager::getEditor(int index, QTabWidget* tabsWidget) const {
     return (Editor*)selectedWidget->widget(index);
 }
 
-bool EditorManager::closeEditor(Editor* editor, bool transferFocus, bool force) {
+bool EditorManager::closeEditor(Editor* editor, bool transferFocus, bool force, bool discard) {
     QMutexLocker locker(&mMutex);
     if (!editor||editor->removing()||!findPageControlForEditor(editor))return false;
     if(editor->property("redpandaCloseInProgress").toBool())return false;
@@ -595,7 +602,7 @@ bool EditorManager::closeEditor(Editor* editor, bool transferFocus, bool force) 
     const auto closeGuard=finally([guard]{if(guard)guard->setProperty("redpandaCloseInProgress",false);});
     if (force) {
         editor->save(true,false);
-    } else if (editor->modified()) {
+    } else if (editor->modified() && !discard) {
         // ask user if he wants to save
         QMessageBox::StandardButton reply;
         auto question=new QMessageBox(QMessageBox::Question,QObject::tr("Save"),
@@ -862,7 +869,7 @@ Editor *EditorManager::operator[](int index)
     return nullptr;
 }
 
-bool EditorManager::closeAll(bool force) {
+bool EditorManager::closeAll(bool force, const std::function<bool(Editor *)> &discard) {
 //    beginUpdate();
 //    auto end = finally([this] {
 //        this->endUpdate();
@@ -871,7 +878,7 @@ bool EditorManager::closeAll(bool force) {
         Editor* e = getEditor(0,mLeftPageWidget);
         if (e->parser())
             resetCppParser(e->parser());
-        if (!closeEditor(e,false,force)) {
+        if (!closeEditor(e, false, force, discard && discard(e))) {
             return false;
         }
     }
@@ -879,7 +886,7 @@ bool EditorManager::closeAll(bool force) {
         Editor* e = getEditor(0,mRightPageWidget);
         if (e->parser())
             resetCppParser(e->parser());
-        if (!closeEditor(e,false,force)) {
+        if (!closeEditor(e, false, force, discard && discard(e))) {
             return false;
         }
     }

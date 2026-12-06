@@ -38,8 +38,9 @@ private slots:
     void toolFailures(){QFETCH(QByteArray,mode);qputenv("REDPANDA_FAKE_FORMAT",mode);RustFormatter formatter(QCoreApplication::applicationFilePath(),mTemp.filePath("fake.rs"),"2024",{},100);QString error;bool ok=true;QElapsedTimer timer;timer.start();
         QVERIFY(formatter.refomat("fn main(){}",error,ok).isEmpty());QVERIFY(!ok);QVERIFY(!error.isEmpty());QVERIFY(timer.elapsed()<3000);
     }
-    void documentChangesDuringFormatting(){qputenv("REDPANDA_FAKE_FORMAT","delay");bool current=true;QTimer::singleShot(10,this,[&]{current=false;});RustFormatter formatter(QCoreApplication::applicationFilePath(),mTemp.filePath("fake.rs"),"2024",[&]{return current;},1000);QString error;bool ok=true;
-        QVERIFY(formatter.refomat("fn main(){}",error,ok).isEmpty());QVERIFY(!ok);QVERIFY(error.contains("cambiato"));
+    void documentChangesDuringFormatting(){qputenv("REDPANDA_FAKE_FORMAT","hang");bool current=true;QTimer::singleShot(10,this,[&]{current=false;});RustFormatter formatter(QCoreApplication::applicationFilePath(),mTemp.filePath("fake.rs"),"2024",[&]{return current;});QString error;bool ok=true;
+        QElapsedTimer elapsed;elapsed.start();
+        QVERIFY(formatter.refomat("fn main(){}",error,ok).isEmpty());QVERIFY(!ok);QVERIFY(error.contains("cambiato"));QVERIFY(elapsed.elapsed()<3000);
     }
 };
 int main(int argc,char **argv){

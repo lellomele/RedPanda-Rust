@@ -21,6 +21,7 @@
 #include <QSplitter>
 #include <QWidget>
 #include <QRecursiveMutex>
+#include <functional>
 #include "utils.h"
 #include "editor.h"
 #include "reformatter/astyleformatter.h"
@@ -49,7 +50,7 @@ public:
 
     Editor* getEditor(int index=-1, QTabWidget* tabsWidget=nullptr) const;
 
-    bool closeEditor(Editor* editor, bool transferFocus=true, bool force=false);
+    bool closeEditor(Editor* editor, bool transferFocus=true, bool force=false, bool discard=false);
 
     bool swapEditor(Editor* editor);
     void activeEditor(Editor *e, bool focus);
@@ -61,7 +62,7 @@ public:
     bool projectEditorsModified();
     void clearProjectEditorsModified();
 
-    bool closeAll(bool force = false);
+    bool closeAll(bool force = false, const std::function<bool(Editor *)> &discard = {});
     bool closeOthers(Editor* editor);
 
     void forceCloseEditor(Editor* editor);

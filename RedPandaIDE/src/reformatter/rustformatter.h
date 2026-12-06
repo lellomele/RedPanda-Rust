@@ -6,7 +6,8 @@
 #include <functional>
 class RustFormatter final:public BaseReformatter {
 public:
-    RustFormatter(QString tool,QString file,QString edition,std::function<bool()> current={},int timeout=10000);
+    static constexpr int DefaultTimeoutMs = 120000;
+    RustFormatter(QString tool,QString file,QString edition,std::function<bool()> current={},int timeout=DefaultTimeoutMs);
     QString refomat(const QString &content,QString &error,bool &ok) override;
     static QString editionForFile(const QString &file,const QString &fallback,QString &error);
 private:

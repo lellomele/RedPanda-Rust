@@ -30,6 +30,8 @@
 #include "widgets/headercompletionpopup.h"
 #include "widgets/functiontooltipwidget.h"
 #include "caretlist.h"
+#include "sessionstore.h"
+#include <QJsonArray>
 #include "symbolusagemanager.h"
 #include "codesnippetsmanager.h"
 #include "todoparser.h"
@@ -196,6 +198,7 @@ public:
     SearchDialog *searchDialog() const;
 
     SearchResultModel* searchResultModel();
+    QString rustProjectFolder() const;
 
     CodeCompletionPopup *completionPopup() const;
 
@@ -301,7 +304,7 @@ private:
     void stretchMessagesPanel(bool open);
     void stretchExplorerPanel(bool open);
     void prepareDebugger();
-    void doAutoSave(Editor *e);
+    bool doAutoSave(Editor *e);
     void createCustomActions();
     void initToolButtons();
     void buildContextMenus();
@@ -1093,6 +1096,7 @@ private:
     RustDebugPanel *mRustDebugPanel=nullptr;
     RustNavigation *mRustNavigation=nullptr;
     bool mRustPreparingDebug=false;
+    bool mRustPreparingCommand=false;
     QSet<QString> mRustBreakpointFiles;
     QAction *mRustRestartAnalyzer=nullptr;
     QString mRustRoot;
@@ -1111,7 +1115,11 @@ public:
     int runRustUiChecks(const QString &outputDir);
 private:
     bool mSessionPersistenceEnabled=false;
-    QByteArray mLastOpenSessionBytes;
+    SessionStore::OpenJournal mOpenJournal;
+    QJsonArray mUnavailableSessionFiles;
+    QString mUnavailableSessionFolder;
+    QString mSessionFallbackFolder;
+    QString mSessionWriteError;
 public:
 
     bool isClosingAll() const;

@@ -50,6 +50,7 @@ void EnvironmentSettings::doLoad()
     mLanguage = stringValue("language", QLocale::system().name());
     mIconSet = stringValue("icon_set","contrast");
     mUseCustomIconSet = boolValue("use_custom_icon_set", false);
+    mUseCustomTheme = boolValue("use_custom_theme", false);
     mComboboxWheel = boolValue("enable_combobox_wheel", false);
 
     mCurrentFolder = stringValue("current_folder",QDir::currentPath());

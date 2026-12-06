@@ -20,6 +20,11 @@ GitManager::GitManager(QObject *parent) : QObject(parent)
 {
 }
 
+GitManager::GitManager(const QString &gitPath, const QString &appDir, const QString &helperDir)
+    : mQueryGitPath(gitPath), mQueryAppDir(appDir), mQueryHelperDir(helperDir)
+{
+}
+
 bool GitManager::createRepository(const QString &folder, QString &output)
 {
     output.clear();
@@ -108,7 +113,10 @@ QString GitManager::rootFolder(const QString &folder)
     QStringList args;
     args.append("rev-parse");
     args.append("--show-toplevel");
-    return runGit(folder,args).trimmed();
+    const QString output = runGit(folder,args).trimmed();
+    if (!isSuccess(output) || !QDir::isAbsolutePath(output) || !QFileInfo(output).isDir())
+        return {};
+    return QDir::cleanPath(output);
 }
 
 bool GitManager::isFileInRepository(const QFileInfo& fileInfo)
@@ -624,7 +632,7 @@ bool GitManager::reset(const QString &folder, const QString &commit,
 
 bool GitManager::isValid()
 {
-    return pSettings->vcs().gitOk();
+    return !mQueryGitPath.isEmpty() || (pSettings && pSettings->vcs().gitOk());
 }
 
 QString GitManager::runGit(const QString& workingFolder, const QStringList &args)
@@ -633,21 +641,24 @@ QString GitManager::runGit(const QString& workingFolder, const QStringList &args
     const auto unlocked = qScopeGuard([this]{mOperationMutex.unlock();});
     if (!isValid())
         return "fatal: git doesn't exist";
-    QFileInfo fileInfo(pSettings->vcs().gitPath());
+    const bool backgroundQuery = !mQueryGitPath.isEmpty();
+    QFileInfo fileInfo(backgroundQuery ? mQueryGitPath : pSettings->vcs().gitPath());
+    const QString appDir = backgroundQuery ? mQueryAppDir : pSettings->dirs().appDir();
+    const QString helperDir = backgroundQuery ? mQueryHelperDir : pSettings->dirs().appLibexecDir();
     if (!fileInfo.exists())
         return "fatal: git doesn't exist";
     emit gitCmdRunning(QString("Running in \"%1\": \n \"%2\" \"%3\"")
                        .arg(workingFolder,
-                            pSettings->vcs().gitPath(),
+                            fileInfo.absoluteFilePath(),
                             args.join("\" \"")));
 //    qDebug()<<"---------";
 //    qDebug()<<args;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
 #ifdef Q_OS_WIN
-    env.insert("PATH",pSettings->dirs().appDir()+QDir::listSeparator()+fileInfo.absolutePath()+QDir::listSeparator()+env.value("PATH"));
-    const auto askPass = includeTrailingPathDelimiter(pSettings->dirs().appDir())+"redpanda-win-git-askpass.exe";
+    env.insert("PATH",appDir+QDir::listSeparator()+fileInfo.absolutePath()+QDir::listSeparator()+env.value("PATH"));
+    const auto askPass = QDir(appDir).filePath("redpanda-win-git-askpass.exe");
 #else // Unix
-    const auto askPass = includeTrailingPathDelimiter(pSettings->dirs().appLibexecDir())+"redpanda-git-askpass";
+    const auto askPass = QDir(helperDir).filePath("redpanda-git-askpass");
 #endif
     env.insert("LC_ALL", "C"); env.insert("LANGUAGE", "");
     env.insert("GIT_TERMINAL_PROMPT", "0");
@@ -686,7 +697,7 @@ QString GitManager::runGit(const QString& workingFolder, const QStringList &args
         connect(progress.get(), &QProgressDialog::canceled, &loop, [&] { abort(tr("Git cancelled")); });
     }
     process.start(fileInfo.absoluteFilePath(), args); process.closeWriteChannel();
-    if(interactive){deadline.start(120000);loop.exec();deadline.stop();}
+    if(interactive){if(process.state()!=QProcess::NotRunning){deadline.start(120000);loop.exec();deadline.stop();}}
     else{
         // QFileSystemModel calls its icon provider while holding model locks.
         // Processing the application event queue here can deadlock the model
@@ -806,6 +817,7 @@ QString GitManager::escapeUTF8String(const QByteArray &rawString)
 
 QStringList GitManager::pathLines(const QString &output)
 {
+    if (!isSuccess(output)) return {};
     auto lines=textToLines(output);
     for(auto &line:lines)if(line.size()>=2&&line.startsWith('"')&&line.endsWith('"'))
         line=escapeUTF8String(line.toUtf8());

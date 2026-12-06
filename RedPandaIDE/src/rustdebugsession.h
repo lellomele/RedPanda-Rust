@@ -75,6 +75,8 @@ private:
     QHash<QString,QJsonArray> mBreakpoints;
     QSet<QString> mDirtyBreakpointFiles;
     QJsonArray mFunctionBreakpoints;
+    bool mFunctionBreakpointsDirty=false;
+    int mFunctionBreakpointRequest=0;
     QByteArray mInput;
     QString mToken,mProgram,mDirectory,mAdapterPath;
     QStringList mArguments;

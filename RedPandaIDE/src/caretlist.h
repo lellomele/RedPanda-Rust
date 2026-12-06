@@ -22,6 +22,9 @@
 #include <QObject>
 
 class Editor;
+#if QT_VERSION_MAJOR >= 6
+Q_MOC_INCLUDE("src/editor.h")
+#endif
 
 struct EditorCaret{
     Editor* editor;

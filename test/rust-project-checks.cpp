@@ -7,11 +7,24 @@
 #include "rustprojectoptions.h"
 #include "rustworkspace.h"
 #include "rusttools.h"
+#include "rust-toolchain-fixture.h"
+#include "rust-workspace-trace.h"
 class RustProjectChecks final:public QObject{
     Q_OBJECT
     QTemporaryDir mTemp;
     static bool put(const QString &path,const QByteArray &text){QFile file(path);return file.open(QIODevice::WriteOnly)&&file.write(text)==text.size();}
-    static int run(RustWorkspace &workspace,const QString &root,const QString &command){QSignalSpy done(&workspace,&RustWorkspace::finished);if(!workspace.start(root,command))return -999;QElapsedTimer timer;timer.start();while(done.isEmpty()&&timer.elapsed()<45000)QTest::qWait(30);return done.isEmpty()?-998:done.first()[0].toInt();}
+    static int run(RustWorkspace &workspace,const QString &path,const QString &command,bool standalone=false){
+        RustWorkspaceTrace trace(workspace);
+        QSignalSpy done(&workspace,&RustWorkspace::finished);
+        if(!(standalone ? workspace.startFile(path,command) : workspace.start(path,command))) return -999;
+        if(done.isEmpty() && !done.wait(RustTest::coldCommandMs)){
+            qWarning()<<"command deadline exceeded"<<command<<path;
+            workspace.stop();
+            if(done.isEmpty()) done.wait(15000);
+            return -998;
+        }
+        return done.first()[0].toInt();
+    }
 private slots:
     void init(){QVERIFY(mTemp.isValid());RustTools::setSettingsFile(mTemp.filePath("settings.ini"));}
     void cleanup(){RustTools::setSettingsFile({});}
@@ -56,8 +69,8 @@ fn main(){println!("VALUE {}",VALUE);println!("ARGS {:?}",std::env::args().skip(
         const auto root=mTemp.filePath("single-config");QDir().mkpath(root);const auto file=root+"/single.rs";
         QVERIFY(put(file,"fn main(){println!(\"ARGS {:?}\",std::env::args().skip(1).collect::<Vec<_>>());println!(\"{}\",std::env::var(\"RPR_CONFIG_TEST\").unwrap());}\n"));
         RustProjectOptions options;options.release=true;options.arguments={"quoted arg",""};options.environment.insert("RPR_CONFIG_TEST","SINGLE_ENV_OK");options.rustFlags={"-C","overflow-checks=on"};QString error;QVERIFY(options.save(root,error));
-        RustWorkspace workspace;QString output;connect(&workspace,&RustWorkspace::output,this,[&](const QString &text){output+=text;});QSignalSpy done(&workspace,&RustWorkspace::finished);
-        QVERIFY(workspace.startFile(file,"run"));QTRY_COMPARE_WITH_TIMEOUT(done.count(),1,30000);QCOMPARE(done.first()[0].toInt(),0);QVERIFY(output.contains("quoted arg")&&output.contains("SINGLE_ENV_OK"));
+        RustWorkspace workspace;QString output;connect(&workspace,&RustWorkspace::output,this,[&](const QString &text){output+=text;});
+        QCOMPARE(run(workspace,file,"run",true),0);QVERIFY(output.contains("quoted arg")&&output.contains("SINGLE_ENV_OK"));
     }
     void cargoExamplesBenchAndMultipleTargets(){
         const auto root=mTemp.filePath(QString::fromUtf8("workspace città con spazi"));

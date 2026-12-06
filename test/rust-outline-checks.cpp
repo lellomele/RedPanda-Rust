@@ -23,6 +23,16 @@ class RustOutlineChecks:public QObject {
     static QStringList names(RustOutlineModel &m,const QModelIndex &parent={}){QStringList result;for(int row=0;row<m.rowCount(parent);++row)result.append(m.data(m.index(row,0,parent),RustOutlineModel::NameRole).toString());return result;}
     static QModelIndex named(RustOutlineModel &m,const QString &name,const QModelIndex &parent={}){for(int row=0;row<m.rowCount(parent);++row){const auto i=m.index(row,0,parent);if(m.data(i,RustOutlineModel::NameRole)==name)return i;const auto child=named(m,name,i);if(child.isValid())return child;}return {};}
 private slots:
+    void matchingImplKeepsAmbiguousDeclarationsSeparate(){
+        RustOutlineModel model;QString error;
+        auto tree=fixture();
+        tree.append(tree.first());
+        QVERIFY2(model.setSymbols(tree,"/probe.rs",source,error),qPrintable(error));
+        QCOMPARE(model.rowCount(),5);
+        const auto impl=named(model,"impl Tank");
+        QVERIFY(impl.isValid());
+        QCOMPARE(model.rowCount(impl),3);
+    }
     void structureMergeIconsAndVisibility(){
         RustOutlineModel model;QAbstractItemModelTester tester(&model,QAbstractItemModelTester::FailureReportingMode::QtTest);int calls=0;
         model.setStyler([&](int kind,int visibility,bool){++calls;QPixmap p(16,16);p.fill(kind==23?Qt::cyan:visibility==2?Qt::green:Qt::red);return RustOutlineModel::Style{QIcon(p),Qt::blue};});

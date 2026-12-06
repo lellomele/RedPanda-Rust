@@ -19,14 +19,15 @@ public:
     RustEditorSupport(Editor *editor,RustLspClient *client);
     ~RustEditorSupport();
     void complete(bool explicitRequest=true);
+    bool synchronize();
 signals:
     void definitionRequested(const QString &path,int line,int character);
 private:
     bool eventFilter(QObject *watched,QEvent *event) override;
     bool isRust() const;
     void detach();
-    bool synchronize();
     void dismiss();
+    void resumeExplicitCompletion();
     void hover();
     void signatureHelp();
     void definitionAt(const QSynedit::CharPos &position);
@@ -38,7 +39,10 @@ private:
     Editor *mEditor;
     QPointer<RustLspClient> mClient;
     QListWidget *mPopup;
-    QTimer mSync,mComplete,mHover,mSignature;
+    QTimer mSync,mComplete,mHover,mSignature,mRetryCompletion;
+    QElapsedTimer mExplicitAge;
+    int mExplicitDelay=1000;
+    int mSettledEmptyReplies=0;
     QString mPath;
     QJsonArray mItems;
     QJsonObject mSelected;

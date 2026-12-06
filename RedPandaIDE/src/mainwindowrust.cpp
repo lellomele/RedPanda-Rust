@@ -37,12 +37,28 @@
 #include <QTreeView>
 #include <QMenu>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QUrl>
 #include <QFormLayout>
 #include <QDialogButtonBox>
 #include <QCheckBox>
 #include <QTableView>
 #include <QHeaderView>
+
+QString MainWindow::rustProjectFolder() const
+{
+    const auto editor = mEditorManager->getEditor();
+    if (editor && !editor->isNew()) {
+        const auto relative = QDir(mRustRoot).relativeFilePath(editor->filename());
+        if (!mRustRoot.isEmpty() && !QDir::isAbsolutePath(relative)
+            && relative != ".." && !relative.startsWith("../"))
+            return mRustRoot;
+        const auto root = RustWorkspace::findRoot(editor->filename());
+        if (!root.isEmpty())
+            return root;
+    }
+    return mRustRoot;
+}
 
 void MainWindow::initRustWorkspace() {
     RustTools::setSettingsFile(pSettings->filename());
@@ -244,38 +260,84 @@ void MainWindow::applyRustUiRestrictions(){
     ui->actionInterrupt->setVisible(true);
 }
 bool MainWindow::runRustCommand(const QString &command){
-    if(mRustWorkspace->busy()||(mRustDebugger&&mRustDebugger->active()))return false;
+    if(mRustPreparingCommand||mRustWorkspace->busy()||(mRustDebugger&&mRustDebugger->active()))return false;
     const QPointer<MainWindow> self(this);QPointer<Editor> editor=mEditorManager->getEditor();
-    // Save the active Rust document before deciding whether it belongs to Cargo.
-    if(editor && editor->fileType()==FileType::RustSource && (editor->modified()||editor->isNew())){
-        if(!editor->save()||!self||!editor||editor->removing())return false;
+    mRustPreparingCommand=true;
+    const auto release=qScopeGuard([self]{if(self)self->mRustPreparingCommand=false;});
+    // An untitled source has no directory until Save As succeeds.
+    if(editor&&editor->isNew()&&editor->fileType()==FileType::RustSource){
+        if(!editor->save()||!self||!editor||editor->removing()||editor->isNew())return false;
     }
-    QString root=editor?RustWorkspace::findRoot(editor->filename()):QString();
-    if(editor && editor->fileType()==FileType::RustSource && root.isEmpty()){
-        ui->txtToolsOutput->clear();ui->tableIssues->clearIssues();
-        stretchMessagesPanel(true);ui->tabMessages->setCurrentWidget(ui->tabToolsOutput);
-        return mRustWorkspace->startFile(editor->filename(),command);
+    const auto detectedRoot=editor?RustWorkspace::findRoot(editor->filename()):QString();
+    QString root=detectedRoot;
+    const bool standalone=editor&&editor->fileType()==FileType::RustSource&&root.isEmpty();
+    if(standalone)root=QFileInfo(editor->filename()).absolutePath();
+    else if(root.isEmpty()){
+        root=mRustRoot;
+        if(root.isEmpty()){openRustWorkspace();if(!self)return false;root=mRustRoot;}
     }
-    if(root.isEmpty())root=mRustRoot;
-    if(root.isEmpty()){openRustWorkspace();if(!self)return false;root=mRustRoot;}
     if(root.isEmpty())return false;
-    // A failed or cancelled save must abort the command, preserving the document.
-    const QString prefix=QDir::cleanPath(root)+"/";
-    QList<QPointer<Editor>> documents;for(int i=0;i<mEditorManager->pageCount();++i)documents.append((*mEditorManager)[i]);
-    for(const auto &e:documents){if(!e||e->removing())continue;
-        const QString path=QDir::fromNativeSeparators(QFileInfo(e->filename()).absoluteFilePath());
-        if((e==editor||path.startsWith(prefix,PATH_SENSITIVITY)) && (e->modified()||e->isNew())){
-            if(!e->save()||!self||!e||e->removing())return false;
+    const QString target=editor?editor->filename():QString();
+    auto prefix=QDir::cleanPath(root);
+    if(!prefix.endsWith('/'))prefix+='/';
+    QList<QPair<QPointer<Editor>,QString>> documents;
+    QList<QPair<QPointer<Editor>,QString>> externalDocuments;
+    QStringList external;
+    for(int i=0;i<mEditorManager->pageCount();++i){
+        const QPointer<Editor> document=(*mEditorManager)[i];
+        if(!document||document->removing()||document->isNew()||!document->modified())continue;
+        const auto path=QFileInfo(document->filename()).absoluteFilePath();
+        documents.append({document,path});
+        if(document!=editor&&!path.startsWith(prefix,PATH_SENSITIVITY)){
+            external.append(path);
+            externalDocuments.append({document,path});
         }
     }
-    if(!self||(editor&&editor->removing()))return false;
-    for(const auto &e:documents)if(e&&!e->removing()&&(e==editor||QDir::fromNativeSeparators(QFileInfo(e->filename()).absoluteFilePath()).startsWith(prefix,PATH_SENSITIVITY))&&e->modified()){
-        statusBar()->showMessage(tr("Un documento è cambiato durante il salvataggio: ripeti il comando."),12000);return false;
+    // Rust can import files outside the target directory through path dependencies,
+    // #[path] and include!(). Ask before writing other open documents.
+    if(!external.isEmpty()){
+        QPointer<QMessageBox> confirm=new QMessageBox(QMessageBox::Question,tr("Sorgenti modificati fuori dalla cartella"),
+            tr("Alcuni documenti modificati sono fuori dalla cartella di compilazione. "
+               "Puoi salvarli oppure compilare usando la loro versione su disco. I dettagli elencano i file interessati."),
+            QMessageBox::Save|QMessageBox::Cancel,this);
+        auto useDisk=confirm->addButton(tr("Usa le copie su disco"),QMessageBox::ActionRole);
+        confirm->setObjectName("rustConfirmExternalSaves");
+        confirm->setDetailedText(external.join('\n'));
+        confirm->setDefaultButton(QMessageBox::Cancel);
+        confirm->exec();
+        if(!self||!confirm)return false;
+        const auto clicked=confirm->clickedButton();
+        const bool saved=clicked==confirm->button(QMessageBox::Save);
+        const bool keep=clicked==useDisk;
+        confirm->deleteLater();
+        if(!saved&&!keep)return false;
+        if(saved)externalDocuments.clear();
     }
-    if(editor){const auto detected=RustWorkspace::findRoot(editor->filename());if(!detected.isEmpty())root=detected;}
-    mRustRoot=root;ui->txtToolsOutput->clear();ui->tableIssues->clearIssues();
+    for(const auto &input:documents){
+        const auto document=input.first;
+        if(!document||document->removing()||QFileInfo(document->filename()).absoluteFilePath()!=input.second)return false;
+        if(externalDocuments.contains(input))continue;
+        if(document->modified()&&!document->save())return false;
+        if(!self||!document||document->removing())return false;
+    }
+    // Save callbacks can process events, open another file or edit an earlier one.
+    for(int i=0;i<mEditorManager->pageCount();++i){
+        const auto document=(*mEditorManager)[i];
+        if(document&&!document->removing()&&!document->isNew()&&document->modified()&&
+           !externalDocuments.contains({document,QFileInfo(document->filename()).absoluteFilePath()})){
+            statusBar()->showMessage(tr("Un documento è cambiato durante il salvataggio: ripeti il comando."),12000);
+            return false;
+        }
+    }
+    if(!target.isEmpty()&&(!editor||editor->removing()||editor->filename()!=target))return false;
+    if(editor&&RustWorkspace::findRoot(target)!=detectedRoot){
+        statusBar()->showMessage(tr("La cartella del progetto è cambiata: ripeti il comando."),12000);
+        return false;
+    }
+    if(!standalone)mRustRoot=root;
+    ui->txtToolsOutput->clear();ui->tableIssues->clearIssues();
     stretchMessagesPanel(true);ui->tabMessages->setCurrentWidget(ui->tabToolsOutput);
-    return mRustWorkspace->start(root,command);
+    return standalone?mRustWorkspace->startFile(target,command):mRustWorkspace->start(root,command);
 }
 void MainWindow::openRustWorkspace(){
     if(mRustWorkspace->busy())return;

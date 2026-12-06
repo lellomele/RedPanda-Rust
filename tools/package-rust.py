@@ -3,7 +3,7 @@
 # Runtime traversal and component notice mapping reused from RedPanda-CPP
 # platform/windows/fork-packaging/complete-runtime.py, with original notices retained.
 from pathlib import Path
-import subprocess, os, re, shutil, json, argparse, hashlib, zipfile
+import subprocess, os, re, shutil, json, argparse, hashlib, zipfile, uuid
 parser=argparse.ArgumentParser(description="Package Red Panda Rust with complete private Qt runtime and notices")
 parser.add_argument('--installed',required=True,type=Path)
 parser.add_argument('--build',required=True,type=Path)
@@ -13,9 +13,16 @@ parser.add_argument('--output',required=True,type=Path)
 args=parser.parse_args()
 source=Path(__file__).resolve().parent.parent
 sdk=args.qt_prefix;compiler=args.compiler_prefix
-env=os.environ.copy();env['PATH']=str(compiler/'bin')+';'+env.get('PATH','')
+env=os.environ.copy();env['PATH']=str(sdk/'bin')+';'+str(compiler/'bin')+';'+env.get('PATH','')
 def imports(path):
- p=subprocess.run([str(compiler/'bin/objdump.exe'),'-p',str(path)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,timeout=20)
+ # A suspended Windows host can exhaust the deadline while objdump is idle.
+ # Reading the import table is idempotent and safe to repeat once after resume.
+ for timeout in (20, 60):
+  try:
+   p=subprocess.run([str(compiler/'bin/objdump.exe'),'-p',str(path)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,timeout=timeout)
+   break
+  except subprocess.TimeoutExpired:
+   if timeout==60:raise
  if p.returncode:raise RuntimeError('Cannot inspect '+str(path))
  return re.findall(r'DLL Name:\s*(\S+)',p.stdout.decode('utf-8',errors='replace'))
 
@@ -94,14 +101,14 @@ def copy_notices(payload, build):
   versions['tomlplusplus']='3.4.0';components['tomlplusplus']=['RedPandaRust.exe']
   origins['tomlplusplus']='https://github.com/marzer/tomlplusplus/tree/v3.4.0'
  if 'LUA_ADDON:BOOL=ON' in cache:
-  header=Path(__file__).resolve().parents[3]/'libs/lua/lua/lua.h'
+  header=Path(__file__).resolve().parents[1]/'libs/lua/lua/lua.h'
   text=header.read_text(encoding='utf-8');start=text.rfind('/*',0,text.index('* Copyright (C) 1994-2023 Lua.org'))
   end=text.index('*/',start)+2;notice=text[start:end]
   if 'Permission is hereby granted' not in notice:raise RuntimeError('Lua MIT notice not found in corresponding sources')
   destination=license_root/'lua';destination.mkdir(exist_ok=True)
   (destination/'LICENSE.txt').write_text(notice+'\n',encoding='utf-8')
   versions['lua']='.'.join(re.search(r'#define LUA_VERSION_'+part+r'\s+"([^"]+)"',text).group(1) for part in ('MAJOR','MINOR','RELEASE'))
-  components['lua']=['app/RedPandaIDE-core.exe (embedded Lua)'];origins['lua']='libs/lua/lua/lua.h; https://www.lua.org/license.html'
+  components['lua']=['RedPandaRust.exe'];origins['lua']='libs/lua/lua/lua.h; https://www.lua.org/license.html'
  index=[]
  for component,modules in sorted(components.items()):
   notices=sorted(p for p in (license_root/component).rglob('*') if p.is_file())
@@ -112,16 +119,22 @@ def copy_notices(payload, build):
  (license_root/'README.txt').write_text('English\nThird-party licenses and original notices are retained in the component folders.\nCOMPONENTS.json maps distributed modules to their notices and SHA-256 checksums.\nArtistic Style and embedded Lua use MIT; ICU includes its complete upstream notice.\nThe IDE, launcher and Console Pauser sources are in the Sources archive of this release.\nQt is dynamically linked; its DLLs may be replaced with compatible builds under their licenses.\n\nItaliano\nLe licenze e i notice originali sono conservati nelle cartelle dei componenti.\nCOMPONENTS.json associa moduli distribuiti, notice e impronte SHA-256.\nArtistic Style e Lua incorporato usano MIT; ICU include il notice upstream completo.\nI sorgenti di IDE, launcher e Console Pauser sono nello ZIP Sources della release.\nQt è collegato dinamicamente: le DLL sono sostituibili con build compatibili secondo le relative licenze.\n',encoding='utf-8')
  return index
 
-if args.output.exists() or args.output.with_suffix('.zip').exists():
+archive_path = args.output.with_name(args.output.name + '.zip')
+if args.output.exists() or archive_path.exists():
     raise RuntimeError('Choose a new package output; existing packages are preserved')
-stage=args.output.parent/(args.output.name+'-staging')
-if stage.exists():raise RuntimeError('Staging already exists: '+str(stage))
-stage.mkdir(parents=True)
+args.output.parent.mkdir(parents=True,exist_ok=True)
+# The distributed directory must inherit access from its destination. On Windows,
+# mkdtemp creates an owner-only ACL that survives renaming the staging directory.
+stage=args.output.with_name(args.output.name+'-staging-'+uuid.uuid4().hex)
+stage.mkdir()
+temporary_archive=stage.with_name(stage.name+'.zip')
 try:
     for name in ('RedPandaRust.exe','README.md','ATTRIBUTIONS.md','LICENSE','FORK_NOTICE.txt','qt.conf'):
         shutil.copy2(args.installed/name,stage/name)
     (stage/'config').mkdir()
-    for helper in ('rust-console-bridge.exe','redpanda-win-git-askpass.exe'):
+    (stage/'docs').mkdir()
+    shutil.copy2(source/'docs/RUST_ADAPTATIONS.json',stage/'docs/RUST_ADAPTATIONS.json')
+    for helper in ('rust-console-bridge.exe','redpanda-win-git-askpass.exe','consolepauser.exe'):
         if not (args.installed/helper).is_file():raise RuntimeError('Required helper missing: '+helper)
         shutil.copy2(args.installed/helper,stage/helper)
     shutil.copy2(source/'RedPandaIDE/resources/appicon/red-panda-rust.ico',stage/'red-panda-rust.ico')
@@ -141,14 +154,28 @@ try:
                 shutil.copy2(candidate,target);extra.append(dll)
             queue.append(target)
     notices=copy_notices(stage,args.build)
-    (stage/'licenses/README.txt').write_text('Third-party notices are retained by component. COMPONENTS.json maps the distributed binaries to their licenses and checksums. Qt is dynamically linked; compatible DLL replacements are permitted under its licenses. Complete matching IDE sources are in RedPandaRust-Sources.zip.\n',encoding='utf-8')
-    report={'modules':len(seen),'unresolved':[],'extraDependencies':extra,'licenseComponents':len(notices),'sourceBase':'18e9afbc8a60a4e5568362fc5e8011a8050cc84c'}
+    (stage/'licenses/README.txt').write_text('Third-party notices are retained by component. COMPONENTS.json maps the distributed binaries to their licenses and checksums. Qt is dynamically linked; compatible DLL replacements are permitted under its licenses. Complete matching IDE sources: '+args.output.name+'-Sources.zip.\n',encoding='utf-8')
+    report={'modules':len(seen),'unresolved':[],'extraDependencies':extra,'licenseComponents':len(notices)}
+    if (source/'.git').exists():
+        git=['git','-c','safe.directory='+source.as_posix(),'-C',str(source)]
+        report['sourceCommit']=subprocess.check_output([*git,'rev-parse','HEAD'],text=True).strip()
+        report['sourceModified']=bool(subprocess.check_output([*git,'status','--porcelain','--untracked-files=normal']))
     (stage/'RUNTIME.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     (stage/'COPYRIGHT.txt').write_text('Red Panda Rust\nModifiche del fork e adattamento Rust:\nCopyright © 2026 Ing. prof. Raffaele Mele (lellomele@gmail.com)\nOriginal RedPanda-CPP/QSynEdit code: copyright (C) 2020-2026 Roy Qu and contributors.\nGPL-3.0-or-later; original notices and dependency licenses retained.\n',encoding='utf-8')
+    manifest={file.relative_to(stage).as_posix():digest(file) for file in sorted(stage.rglob('*')) if file.is_file()}
+    (stage/'FILES-SHA256.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
+    with zipfile.ZipFile(temporary_archive,'x',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
+        archive.writestr(args.output.name+'/config/', b'')
+        for file in sorted(stage.rglob('*')):
+            if file.is_file():archive.write(file,args.output.name+'/'+file.relative_to(stage).as_posix())
+    with zipfile.ZipFile(temporary_archive) as archive:
+        if archive.testzip() is not None:raise RuntimeError('Archive integrity check failed')
     stage.rename(args.output)
-    with zipfile.ZipFile(args.output.with_suffix('.zip'),'w',zipfile.ZIP_DEFLATED,compresslevel=6) as archive:
-        for file in sorted(args.output.rglob('*')):
-            if file.is_file():archive.write(file,args.output.name+'/'+file.relative_to(args.output).as_posix())
+    try:
+        temporary_archive.rename(archive_path)
+    except OSError:
+        args.output.rename(stage)
+        raise
     print(json.dumps(report,indent=2))
 except Exception:
     print('Incomplete staging retained for diagnosis:',stage)

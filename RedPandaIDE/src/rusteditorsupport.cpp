@@ -48,6 +48,8 @@ RustEditorSupport::RustEditorSupport(Editor *editor,RustLspClient *client):QObje
     mPopup->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);mPopup->hide();
     mSync.setSingleShot(true);mSync.setInterval(180);
     mComplete.setSingleShot(true);mComplete.setInterval(250);
+    mRetryCompletion.setSingleShot(true);
+    connect(&mRetryCompletion,&QTimer::timeout,this,&RustEditorSupport::resumeExplicitCompletion);
     mHover.setSingleShot(true);mHover.setInterval(500);
     mSignature.setSingleShot(true);mSignature.setInterval(200);
     editor->installEventFilter(this);editor->viewport()->installEventFilter(this);
@@ -57,7 +59,7 @@ RustEditorSupport::RustEditorSupport(Editor *editor,RustLspClient *client):QObje
     connect(&mSignature,&QTimer::timeout,this,&RustEditorSupport::signatureHelp);
     connect(mPopup,&QListWidget::itemClicked,this,[this]{acceptCompletion();});
     connect(editor,&QSynedit::QSynEdit::changed,this,[this]{
-        ++mRevision;dismiss();QToolTip::hideText();mHover.stop();
+        ++mRevision;mExplicitPending=false;mRetryCompletion.stop();dismiss();QToolTip::hideText();mHover.stop();
         if(mClient){mClient->cancel(mHoverId);mClient->cancel(mDefinitionId);}
         if(mClient)mClient->cancel(mSignatureId);mSignatureId=0;mSignature.stop();
         mHoverId=mDefinitionId=0;
@@ -78,16 +80,17 @@ RustEditorSupport::RustEditorSupport(Editor *editor,RustLspClient *client):QObje
     connect(client,&RustLspClient::diagnostics,this,&RustEditorSupport::applyDiagnostics);
     connect(client,&RustLspClient::readyChanged,this,[this](bool ready){
         if(!ready){dismiss();QToolTip::hideText();mHoverId=mDefinitionId=0;}
-        else if(mExplicitPending&&mEditor&&mEditor->hasFocus()){mExplicitPending=false;complete();}
+        else resumeExplicitCompletion();
     });
-    mSync.start(0);
+    connect(client,&RustLspClient::indexingFinished,this,&RustEditorSupport::resumeExplicitCompletion);
+    QTimer::singleShot(0,this,[this]{synchronize();});
 }
 RustEditorSupport::~RustEditorSupport(){detach();}
 void RustEditorSupport::detach(){
     if(!mEditor)return;const QPointer<RustEditorSupport> self(this);const QPointer<Editor> editor(mEditor);const auto file=mPath;const auto client=mClient;
     mEditor=nullptr;mPath.clear();mVersion=0;mCompletionId=mResolveId=mHoverId=mDefinitionId=mSignatureId=0;
     disconnect(editor,nullptr,this,nullptr);if(client)disconnect(client,nullptr,this,nullptr);
-    mSync.stop();mComplete.stop();mHover.stop();mSignature.stop();mItems={};mSelected={};
+    mSync.stop();mComplete.stop();mHover.stop();mSignature.stop();mRetryCompletion.stop();mItems={};mSelected={};
     if(editor){editor->removeEventFilter(this);editor->viewport()->removeEventFilter(this);}
     mPopup->hide();QToolTip::hideText();if(!self)return;
     if(client&&!file.isEmpty())client->closeDocument(file);
@@ -110,12 +113,32 @@ void RustEditorSupport::dismiss(){
     if(mClient){mClient->cancel(mCompletionId);mClient->cancel(mResolveId);}
     mCompletionId=mResolveId=0;mSelected={};
 }
+void RustEditorSupport::resumeExplicitCompletion() {
+    if (!mExplicitPending || !mClient || !mClient->ready()) return;
+    if (!isRust() || !mEditor->hasFocus() || mEditor->readOnly() || mEditor->selAvail()
+        || mRevision != mCompletionRevision || mEditor->caretY() != mCompletionLine
+        || mEditor->caretX() != mCompletionCharacter || mExplicitAge.elapsed() >= 240000) {
+        mExplicitPending = false;
+        mRetryCompletion.stop();
+        return;
+    }
+    // Indexing may finish before the reply. Its arrival still belongs to the
+    // original keypress; retain that intent until a usable answer or deadline.
+    if (!mCompletionId && !mPopup->isVisible()) complete(true);
+}
 void RustEditorSupport::complete(bool explicitRequest){
     mComplete.stop();
     if(!pSettings->codeCompletion().enabled()){dismiss();return;}
     if(!isRust()||mEditor->readOnly()||mEditor->selAvail()||!mEditor->hasFocus()||!mClient)return;
     if(!explicitRequest&&!pSettings->codeCompletion().showCompletionWhileInput())return;
     const auto caret=mEditor->caretXY();const auto prefix=mEditor->lineText().left(caret.ch);
+    if(explicitRequest&&(!mExplicitPending||mCompletionRevision!=mRevision||mCompletionLine!=caret.line||mCompletionCharacter!=caret.ch)){
+        mExplicitAge.start();mExplicitDelay=1000;mSettledEmptyReplies=0;
+    }
+    if(mCompletionId&&mCompletionRevision==mRevision&&mCompletionLine==caret.line&&mCompletionCharacter==caret.ch){
+        if(explicitRequest)mExplicitPending=true;
+        return;
+    }
     if(!explicitRequest){
         int count=0;for(int i=prefix.size()-1;i>=0&&wordCharacter(prefix[i]);--i)++count;
         if(!prefix.endsWith('.')&&!prefix.endsWith("::")&&count<std::max(1,pSettings->codeCompletion().minCharRequired()))return;
@@ -124,8 +147,9 @@ void RustEditorSupport::complete(bool explicitRequest){
             (attr->tokenType()==QSynedit::TokenType::Comment||attr->tokenType()==QSynedit::TokenType::String))return;
     }
     dismiss();if(!synchronize())return;
-    if(!mClient->ready()){mExplicitPending=explicitRequest;return;}
-    mExplicitPending=false;mCompletionRevision=mRevision;mCompletionLine=caret.line;mCompletionCharacter=caret.ch;
+    mCompletionRevision=mRevision;mCompletionLine=caret.line;mCompletionCharacter=caret.ch;
+    mExplicitPending=explicitRequest&&mExplicitAge.elapsed()<240000;
+    if(!mClient->ready())return;
     mCompletionId=mClient->requestAt("textDocument/completion",mPath,caret.line,caret.ch);
 }
 void RustEditorSupport::hover(){
@@ -158,11 +182,15 @@ bool RustEditorSupport::eventFilter(QObject *watched,QEvent *event){
     if(event->type()==QEvent::ShortcutOverride){
         auto key=static_cast<QKeyEvent *>(event);
         if((key->key()==Qt::Key_Space&&key->modifiers()==Qt::ControlModifier)||key->key()==Qt::Key_F12||
+            (mExplicitPending&&key->key()==Qt::Key_Escape)||
             (mPopup->isVisible()&&(key->key()==Qt::Key_Return||key->key()==Qt::Key_Enter||key->key()==Qt::Key_Tab||key->key()==Qt::Key_Escape||key->key()==Qt::Key_Up||key->key()==Qt::Key_Down))){event->accept();return true;}
     }
     if(event->type()==QEvent::KeyPress&&watched==mEditor){
         auto key=static_cast<QKeyEvent *>(event);
         if(key->key()==Qt::Key_Space&&key->modifiers()==Qt::ControlModifier){complete();return true;}
+        if(key->key()==Qt::Key_Escape&&mExplicitPending){
+            mExplicitPending=false;mRetryCompletion.stop();dismiss();return true;
+        }
         if(key->key()==Qt::Key_F12&&key->modifiers()==Qt::NoModifier){
             definitionAt(mEditor->caretXY());return true;
         }
@@ -187,7 +215,7 @@ bool RustEditorSupport::eventFilter(QObject *watched,QEvent *event){
         const auto help=static_cast<QHelpEvent *>(event);mHoverPosition=watched==mEditor->viewport()?mEditor->viewport()->mapTo(mEditor,help->pos()):help->pos();hover();return true;
     }
     if(event->type()==QEvent::FocusOut||event->type()==QEvent::Hide||event->type()==QEvent::Leave){
-        if(event->type()!=QEvent::Leave){dismiss();mExplicitPending=false;mComplete.stop();}
+        if(event->type()!=QEvent::Leave){dismiss();mExplicitPending=false;mComplete.stop();mRetryCompletion.stop();}
         mHover.stop();if(mClient)mClient->cancel(mHoverId);mHoverId=0;QToolTip::hideText();
     }
     return false;
@@ -198,10 +226,26 @@ void RustEditorSupport::signatureHelp(){
     mSignatureId=mClient->requestAt("textDocument/signatureHelp",mPath,caret.line,caret.ch);
 }
 void RustEditorSupport::receive(int id,const QString &method,const QString &path,int version,const QJsonValue &value){
-    if(!isRust()||path!=QFileInfo(mPath).absoluteFilePath()||version!=mVersion)return;
+    if(!isRust()||version!=mVersion||RustLspClient::uri(path)!=RustLspClient::uri(mPath))return;
     if(id==mCompletionId&&method=="textDocument/completion"){
         mCompletionId=0;
-        if(mRevision==mCompletionRevision&&mEditor->hasFocus()&&mEditor->caretY()==mCompletionLine&&mEditor->caretX()==mCompletionCharacter)showCompletions(value);
+        if(mRevision==mCompletionRevision&&mEditor->hasFocus()&&mEditor->caretY()==mCompletionLine&&mEditor->caretX()==mCompletionCharacter){
+            showCompletions(value);
+            if(mPopup->isVisible()) {
+                mExplicitPending=false;
+                mRetryCompletion.stop();
+            } else if(mExplicitPending && mExplicitAge.elapsed()<240000) {
+                // Null/cancelled replies are transient. A genuinely empty list
+                // after indexing only needs one confirmation for this caret.
+                if (!value.isNull() && !value.isUndefined() && mClient->analysisReady()
+                    && ++mSettledEmptyReplies >= 2) {
+                    mExplicitPending=false;
+                    return;
+                }
+                mRetryCompletion.start(mExplicitDelay);
+                mExplicitDelay=std::min(30000,mExplicitDelay*2);
+            }
+        }
     }else if(id==mResolveId&&method=="completionItem/resolve"){
         mResolveId=0;
         if(value.isObject())applyCompletion(value.toObject());else dismiss();
@@ -265,6 +309,7 @@ void RustEditorSupport::showCompletions(const QJsonValue &value){
 }
 void RustEditorSupport::acceptCompletion(){
     const auto row=mPopup->currentRow();if(row<0||row>=mItems.size()||!mClient)return;
+    mExplicitPending=false;mRetryCompletion.stop();
     mSelected=mItems[row].toObject();mPopup->hide();
     if(mSelected.contains("data")){
         mResolveId=mClient->resolveCompletion(mPath,mSelected);
@@ -331,7 +376,7 @@ void RustEditorSupport::applyCompletion(const QJsonObject &item){
     if(self&&editor&&!editor->removing()&&mEditor==editor)synchronize();
 }
 void RustEditorSupport::applyDiagnostics(const QString &path,int version,const QJsonArray &items){
-    if(!isRust()||mPath.isEmpty()||QFileInfo(path).absoluteFilePath()!=QFileInfo(mPath).absoluteFilePath()||version!=mVersion||mSyncedRevision!=mRevision)return;
+    if(!isRust()||mPath.isEmpty()||version!=mVersion||mSyncedRevision!=mRevision||RustLspClient::uri(path)!=RustLspClient::uri(mPath))return;
     mEditor->clearSyntaxIssues();int count=0;
     for(const auto &entry:items){
         const auto item=entry.toObject();const auto range=item.value("range").toObject();

@@ -2,7 +2,9 @@ param(
  [Parameter(Mandatory=$true)][string]$QtRoot,
  [string]$CompilerRoot='C:/msys64/mingw64',
  [string]$BuildRoot='',
- [string]$InstallRoot=''
+ [string]$InstallRoot='',
+ [string]$PackageRoot='',
+ [string]$Python='python'
 )
 $ErrorActionPreference='Stop'
 $source=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -15,5 +17,10 @@ if($LASTEXITCODE){throw 'Configurazione fallita'}
 if($LASTEXITCODE){throw 'Compilazione fallita'}
 & "$CompilerRoot/bin/cmake.exe" --install $BuildRoot --prefix $InstallRoot
 if($LASTEXITCODE){throw 'Installazione fallita'}
-& "$QtRoot/bin/windeployqt.exe" --dir $InstallRoot --compiler-runtime --no-translations "$InstallRoot/RedPandaRust.exe"
-if($LASTEXITCODE){throw 'Distribuzione Qt fallita'}
+if ($PackageRoot) {
+    & $Python (Join-Path $source 'tools/package-rust.py') --installed $InstallRoot --build $BuildRoot --qt-prefix $QtRoot --compiler-prefix $CompilerRoot --output $PackageRoot
+    if ($LASTEXITCODE) { throw 'Creazione del pacchetto completo fallita' }
+} else {
+    & "$QtRoot/bin/windeployqt.exe" --dir $InstallRoot --compiler-runtime --no-translations "$InstallRoot/RedPandaRust.exe"
+    if ($LASTEXITCODE) { throw 'Distribuzione Qt fallita' }
+}

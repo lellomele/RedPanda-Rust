@@ -21,9 +21,13 @@
 #include <QDebug>
 #include <QProgressDialog>
 #include <QCompleter>
-#include <QStack>
 #include <QFileDialog>
 #include <QButtonGroup>
+#include <QDirIterator>
+#include <QFutureWatcher>
+#include <QEventLoop>
+#include <QtConcurrent>
+#include <atomic>
 #include <qsynedit/document.h>
 #include <qsynedit/searcher/basicsearcher.h>
 #include <qsynedit/searcher/regexsearcher.h>
@@ -33,6 +37,34 @@
 #include "../project.h"
 #include "../settings.h"
 #include "../systemconsts.h"
+
+namespace {
+QStringList searchFiles(const QString &root, const QStringList &filters, bool recursive,
+                        bool cargo, const std::shared_ptr<std::atomic_bool> &cancelled)
+{
+    QStringList directories{root}, files;
+    while (!directories.isEmpty() && !cancelled->load()) {
+        QDirIterator entries(directories.takeLast(), QDir::AllEntries | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+        while (!cancelled->load() && entries.hasNext()) {
+            entries.next();
+            const QFileInfo entry = entries.fileInfo();
+            if (entry.isSymLink())
+                continue;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 2, 0)
+            if (entry.isJunction())
+                continue;
+#endif
+            if (entry.isDir()) {
+                if (recursive && !(cargo && entry.fileName() == "target"))
+                    directories.append(entry.absoluteFilePath());
+            } else if (entry.isFile() && QDir::match(filters, entry.fileName())) {
+                files.append(entry.absoluteFilePath());
+            }
+        }
+    }
+    return files;
+}
+}
 
 SearchInFileDialog::SearchInFileDialog(QWidget *parent) :
     QDialog(parent),
@@ -169,61 +201,50 @@ void SearchInFileDialog::doSearch(bool replace)
                 }
             }
         }
-    } else if (ui->rbFolder->isChecked()) {
+    } else if (ui->rbFolder->isChecked()
+               || (ui->rbProject->isChecked() && !pMainWindow->rustProjectFolder().isEmpty())) {
+        const bool cargo = ui->rbProject->isChecked();
+        const QString root = cargo ? pMainWindow->rustProjectFolder() : ui->txtFolder->text();
+        const bool recursive = cargo || ui->chkSearchSubFolders->isChecked();
         PSearchResults results = pMainWindow->searchResultModel()->addSearchResults(
                     keyword,
                     searchOptions,
                     useRegex,
-                    SearchFileScope::Folder,
-                    ui->txtFolder->text(),
+                    cargo ? SearchFileScope::wholeProject : SearchFileScope::Folder,
+                    root,
                     ui->txtFilters->text(),
-                    ui->chkSearchSubFolders->isChecked()
+                    recursive
                     );
-        if (ui->txtFilters->text().trimmed().isEmpty()) {
-            ui->txtFilters->setText("*.*");
-        }
-        QDir rootDir(ui->txtFolder->text());
-        // loop through editors, add results to message control
         QProgressDialog progressDlg(
                     tr("Calculating files for searching..."),
                     tr("Abort"),
                     0,
-                    1,
+                    0,
                     pMainWindow);
 
         progressDlg.setWindowModality(Qt::WindowModal);
         progressDlg.show();
-        QCoreApplication::processEvents();
-        QStack<QDir> dirs;
-        QSet<QString> searched;
-        QList<QFileInfo> files;
-        dirs.push(rootDir);
-        QDir::Filters filterOptions=QDir::Files | QDir::NoSymLinks;
-        if (PATH_SENSITIVITY==Qt::CaseSensitive)
-            filterOptions |= QDir::CaseSensitive;
-        while (!dirs.isEmpty()) {
-            QDir dir=dirs.back();
-            dirs.pop_back();
-            if (ui->chkSearchSubFolders->isChecked()) {
-                foreach(const QFileInfo& entry, dir.entryInfoList(QDir::NoSymLinks | QDir::Dirs)) {
-                    if (entry.fileName()==".." || entry.fileName()==".")
-                        continue;
-                    if (!searched.contains(entry.absoluteFilePath())) {
-                        dirs.push_back(QDir(entry.absoluteFilePath()));
-                        searched.insert(entry.absoluteFilePath());
-                    }
-                }
-            }
-            foreach(const QFileInfo& entry, dir.entryInfoList(ui->txtFilters->text().split(";"), filterOptions)) {
-                files.append(entry);
-            }
-            progressDlg.setLabelText(tr("Calculating files for searching (%1)...").arg(files.count()));
-            QCoreApplication::processEvents();
+        auto cancelled = std::make_shared<std::atomic_bool>(false);
+        QFutureWatcher<QStringList> enumeration;
+        QEventLoop wait;
+        connect(&enumeration, &QFutureWatcher<QStringList>::finished, &wait, &QEventLoop::quit);
+        connect(&progressDlg, &QProgressDialog::canceled, &wait, [cancelled, &wait] {
+            cancelled->store(true);
+            wait.quit();
+        });
+        enumeration.setFuture(QtConcurrent::run(searchFiles, root, ui->txtFilters->text().split(';'),
+                                                recursive, cargo, cancelled));
+        if (!enumeration.isFinished())
+            wait.exec();
+        if (cancelled->load() || !enumeration.isFinished()) {
+            cancelled->store(true);
+            return;
         }
+        const QStringList files = enumeration.result();
+        progressDlg.setAutoReset(false);
         progressDlg.setMaximum(files.count());
         int i=0;
-        foreach (const QFileInfo &info, files) {
-            QString curFilename =  info.absoluteFilePath();
+        for (const QString &curFilename : files) {
             i++;
             progressDlg.setValue(i);
             progressDlg.setLabelText(tr("Searching %1/%2...").arg(i).arg(files.count())+"<br/>"+curFilename);
@@ -440,7 +461,7 @@ std::shared_ptr<SearchResultTreeItem> SearchInFileDialog::batchFindInEditor(
 void SearchInFileDialog::showEvent(QShowEvent *event)
 {
     QDialog::showEvent(event);
-    ui->rbProject->setEnabled(pMainWindow->project()!=nullptr);
+    ui->rbProject->setEnabled(!pMainWindow->rustProjectFolder().isEmpty() || pMainWindow->project()!=nullptr);
     if (ui->rbProject->isChecked() && !ui->rbProject->isEnabled())
         ui->rbCurrentFile->setChecked(true);
     if (pSettings->environment().language()=="zh_CN") {

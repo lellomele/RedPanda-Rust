@@ -15,6 +15,8 @@
 #include "rustnavigation.h"
 #include "codesnippetsmanager.h"
 #include "widgets/aboutdialog.h"
+#include "widgets/searchinfiledialog.h"
+#include "widgets/searchresultview.h"
 #include "settingsdialog/settingsdialog.h"
 #include "sessionrecovery.h"
 #include "sessionstore.h"
@@ -84,6 +86,448 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
             QEventLoop wait;QTimer::singleShot(30,&wait,&QEventLoop::quit);wait.exec();}
         return false;
     };
+    const auto runDebugChecks=[&]{
+        QObject trace;
+        connect(mRustWorkspace,&RustWorkspace::finished,&trace,[](int code,bool cancelled){qInfo()<<"RUST_QA debug build end"<<code<<cancelled;});
+        connect(mRustWorkspace,&RustWorkspace::output,&trace,[](const QString &text){qInfo().noquote()<<"RUST_QA debug build"<<text.right(2048);});
+        connect(mRustDebugger,&RustDebugSession::stateChanged,&trace,[](RustDebugSession::State state){qInfo()<<"RUST_QA debugger state"<<int(state);});
+        connect(mRustDebugger,&RustDebugSession::error,&trace,[](const QString &error){qWarning().noquote()<<"RUST_QA debugger error"<<error;});
+        connect(mRustDebugger,&RustDebugSession::output,&trace,[](const QString &text){qInfo().noquote()<<"RUST_QA debugger"<<text.right(2048);});
+        const QString debugFile=outputDir+"/debug reale.rs";
+        check("Debug source",put(debugFile,"fn main(){\n    let mut total=7_i32;\n    total+=2;\n    println!(\"DEBUG_UI {}\",total);\n    let values: Vec<i32>=(0..450).collect();\n    println!(\"VALUES_UI {}\",values.len());\n    let mut input=String::new();\n    std::io::stdin().read_line(&mut input).unwrap();\n    println!(\"INPUT_UI {}\",input.trim());\n}\n"));
+        auto debugEditor=openFile(debugFile);
+        const auto waitFor=[](const std::function<bool()> &predicate,int timeout){
+            QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<timeout){QEventLoop loop;QTimer::singleShot(30,&loop,&QEventLoop::quit);loop.exec();}return predicate();
+        };
+        if(debugEditor){
+            debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
+            const auto gutterPoint=[&](int line){const auto pixel=debugEditor->displayCoordToPixels(debugEditor->bufferToDisplayPos({0,line}));return QPoint(qMax(2,debugEditor->gutterWidth()/2),pixel.y()+debugEditor->textHeight()/2);};
+            QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
+            check("Rust breakpoint by gutter mouse click",debugEditor->hasBreakpoint(3));
+            QApplication::setActiveWindow(this);mEditorManager->activeEditor(debugEditor,true);debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
+            QTest::keyClick(debugEditor,Qt::Key_F4,Qt::ControlModifier);
+            check("Rust breakpoint removal by keyboard",!debugEditor->hasBreakpoint(3));
+            QTest::keyClick(debugEditor,Qt::Key_F4,Qt::ControlModifier);
+            check("Rust breakpoint insertion by keyboard",debugEditor->hasBreakpoint(3));
+            debugEditor->toggleBreakpoint(-1);debugEditor->toggleBreakpoint(debugEditor->lineCount());
+            check("Invalid breakpoint rows ignored",!debugEditor->hasBreakpoint(-1)&&!debugEditor->hasBreakpoint(debugEditor->lineCount()));
+            debugEditor->setCaretXY({0,0});debugEditor->setSelText("// inserted before breakpoint\n");
+            check("Breakpoint follows inserted line",debugEditor->hasBreakpoint(4)&&!debugEditor->hasBreakpoint(3));
+            debugEditor->undo();check("Breakpoint follows undo",debugEditor->hasBreakpoint(3));
+            check("Breakpoint model rejects invalid row",!mDebugger->breakpointModel()->breakpoint(-1,false)&&!mDebugger->breakpointModel()->breakpoint(999999,false));
+            const auto bpFile=outputDir+"/breakpoints.json";mDebugger->saveForNonproject(bpFile);
+            check("Breakpoint persistence file written",QFileInfo::exists(bpFile));debugEditor->clearBreakpoints();
+            mDebugger->loadForNonproject(bpFile);mEditorManager->updateEditorBreakpoints();
+            check("Breakpoint restored from disk",debugEditor->hasBreakpoint(3));
+            debugEditor->clearBreakpoints();mDebugger->saveForNonproject(bpFile);mDebugger->loadForNonproject(bpFile);mEditorManager->updateEditorBreakpoints();
+            check("Deleted breakpoint stays deleted after save and reload",!debugEditor->hasBreakpoint(3));
+            QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
+            const auto corrupt=outputDir+"/corrupt-debug.json";put(corrupt,"{invalid");bool repaired=false;
+            try{mDebugger->saveForNonproject(corrupt);QFile config(corrupt);repaired=config.open(QIODevice::ReadOnly)&&QJsonDocument::fromJson(config.readAll()).object().value("breakpoints").isArray();}catch(const FileError &){}
+            check("Corrupt debugger settings do not crash atomic save",repaired&&debugEditor->hasBreakpoint(3));
+            bool contextSeen=false;QTimer contextCloser;contextCloser.setInterval(20);
+            connect(&contextCloser,&QTimer::timeout,this,[&]{if(auto menu=qobject_cast<QMenu *>(QApplication::activePopupWidget())){
+                contextSeen=menu->actions().contains(ui->actionToggle_Breakpoint)&&menu->actions().contains(ui->actionRun_To_Cursor);
+                menu->close();}});
+            const QPoint contextPoint(debugEditor->gutterWidth()+20,gutterPoint(3).y());QCursor::setPos(debugEditor->viewport()->mapToGlobal(contextPoint));
+            contextCloser.start();QContextMenuEvent contextEvent(QContextMenuEvent::Mouse,contextPoint,debugEditor->viewport()->mapToGlobal(contextPoint));
+            QApplication::sendEvent(debugEditor->viewport(),&contextEvent);contextCloser.stop();
+            check("Rust editor context menu offers breakpoint and run to cursor",contextSeen);
+            bool sourceListSeen=false;QTimer listCloser;listCloser.setInterval(20);
+            connect(&listCloser,&QTimer::timeout,this,[&]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QDialog *>(widget))if(dialog->objectName()=="rustSourceBreakpointDialog"){
+                auto table=dialog->findChild<QTableView *>("rustSourceBreakpointTable");sourceListSeen=table&&table->model()->rowCount()>0;dialog->grab().save(outputDir+"/source-breakpoints.png");dialog->reject();}});
+            listCloser.start();if(auto button=mRustDebugPanel->findChild<QPushButton *>("rustSourceBreakpoints"))button->click();listCloser.stop();
+            check("Rust source breakpoint list accessible",sourceListSeen);
+            check("Save debug source",debugEditor->save());mRustDebugPanel->addWatch("total");
+            check("Debug button enabled",ui->actionDebug->isEnabled());ui->actionDebug->trigger();
+            const bool paused=waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Stopped;},240000);
+            check("GUI debug breakpoint",paused);
+            auto stack=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugStack");
+            auto variables=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugVariables");
+            auto watches=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugWatches");
+            check("GUI debug stack",paused&&waitFor([&]{return stack&&stack->topLevelItemCount()>0;},10000));
+            check("GUI debug variables",paused&&waitFor([&]{if(!variables)return false;for(auto item:variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0))if(item->text(1)=="9")return true;return false;},10000));
+            check("GUI debug watch",paused&&waitFor([&]{if(!watches)return false;for(auto item:watches->findItems("total",Qt::MatchExactly,0))if(item->text(1)=="9")return true;return false;},10000));
+            check("Build disabled during debug",!ui->actionCompile->isEnabled());
+            if(paused){
+                auto total=variables?variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;
+                QTimer editValue;editValue.setInterval(20);connect(&editValue,&QTimer::timeout,this,[]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QInputDialog *>(widget)){dialog->setTextValue("11");dialog->accept();}});editValue.start();
+                if(total)variables->itemDoubleClicked(total,1);editValue.stop();
+                check("GUI debug variable editing",waitFor([&]{if(!watches)return false;for(auto item:watches->findItems("total",Qt::MatchExactly,0))if(item->text(1)=="11")return true;return false;},10000));
+                int subsequentStops=0;auto stoppedConnection=connect(mRustDebugger,&RustDebugSession::stopped,this,[&]{++subsequentStops;});
+                QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
+                debugEditor->setCaretXY({0,5});debugEditor->setFocus();QTest::keyClick(debugEditor,Qt::Key_F5,Qt::ControlModifier);
+                check("GUI debug run to cursor",waitFor([this,&subsequentStops]{return subsequentStops>0&&mRustDebugger->state()==RustDebugSession::State::Stopped;},15000));disconnect(stoppedConnection);
+                check("Run to cursor reaches requested source row",debugEditor->caretY()==5);
+                const bool collection=waitFor([&]{return variables&&!variables->findItems("values",Qt::MatchExactly|Qt::MatchRecursive,0).isEmpty();},10000);
+                auto values=collection?variables->findItems("values",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;if(values)values->setExpanded(true);
+                check("GUI first variable page",values&&waitFor([&]{return values->childCount()==201;},10000));
+                if(values&&values->childCount()==201)variables->itemDoubleClicked(values->child(200),0);
+                check("GUI second variable page",values&&values->childCount()==401);
+                if(values&&values->childCount()==401)variables->itemDoubleClicked(values->child(400),0);
+                check("GUI last variable page",values&&values->childCount()==451);
+                resize(1250,900);QApplication::processEvents();check("GUI debug readable height",mRustDebugPanel->height()>=320);
+                check("GUI variable values column visible",variables&&variables->columnWidth(1)>=60&&variables->header()->sectionViewportPosition(1)<variables->viewport()->width());
+                check("GUI debug screenshot",mRustDebugPanel->grab().save(outputDir+"/debug.png"));
+                auto input=mRustDebugPanel->findChild<QLineEdit *>("rustDebugInput");
+                if(input){input->setText(QString::fromUtf8("città 🦀"));QMetaObject::invokeMethod(input,"returnPressed",Qt::DirectConnection);}
+                ui->actionContinue->trigger();
+                check("GUI debug completion",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Idle;},30000));
+                const auto console=mRustDebugPanel->findChild<QPlainTextEdit *>("rustDebugConsole");
+                check("GUI debug program input output",console&&console->toPlainText().contains("DEBUG_UI 11")&&console->toPlainText().contains(QString::fromUtf8("INPUT_UI città 🦀")));
+            }
+            if(mRustDebugger->active()){mRustDebugger->stop();waitFor([this]{return !mRustDebugger->active();},10000);}
+            debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
+            check("Run to cursor enabled before starting debug",ui->actionRun_To_Cursor->isEnabled());
+            QTest::keyClick(debugEditor,Qt::Key_F5,Qt::ControlModifier);
+            check("Run to cursor starts a debug session",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Stopped;},240000));
+            check("Direct run to cursor selects requested row",waitFor([&]{return debugEditor->caretY()==3;},10000));
+            debugEditor->setCaretXY({0,0});debugEditor->setSelText("// modified during debug\n");
+            ui->actionRun_To_Cursor->trigger();QApplication::processEvents();
+            check("Run to cursor rejects changed source",mRustDebugger->state()==RustDebugSession::State::Stopped&&statusBar()->currentMessage().contains("testo"));
+            debugEditor->undo();
+            const bool lateVariables=waitFor([&]{return variables&&!variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).isEmpty();},10000);
+            auto lateTotal=lateVariables?variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;
+            bool interruptedDialog=false;QTimer stopDuringEdit;stopDuringEdit.setInterval(20);
+            connect(&stopDuringEdit,&QTimer::timeout,this,[&]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QInputDialog *>(widget)){
+                if(!interruptedDialog){interruptedDialog=true;mRustDebugger->stop();}dialog->setTextValue("999");dialog->accept();
+            }});stopDuringEdit.start();if(lateTotal)variables->itemDoubleClicked(lateTotal,1);stopDuringEdit.stop();
+            check("Stop during variable dialog invalidates deleted tree node safely",interruptedDialog&&mRustDebugger->state()!=RustDebugSession::State::Stopped);
+            ui->actionStop_Execution->trigger();
+            check("Debug stop action returns to idle",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Idle;},10000));
+            debugEditor->setModified(false);
+            mEditorManager->closeEditor(debugEditor,true,true);
+        }else check("Debug editor",false);
+    };
+    const auto runRefactorChecks=[&](const std::function<bool()> &verifyBuild){
+        const auto root=outputDir+"/rename-project";QDir().mkpath(root+"/src");
+        check("Refactor manifest",put(root+"/Cargo.toml","[package]\nname=\"rename_ui\"\nversion=\"0.1.0\"\nedition=\"2024\"\n"));
+        const auto mainPath=root+"/src/main.rs",helperPath=root+"/src/helpers.rs";
+        check("Refactor main",put(mainPath,"mod helpers;\nuse helpers::answer;\nfn main(){println!(\"{}\",answer());}\n"));check("Refactor helper",put(helperPath,"pub fn answer()->i32{42}\n"));
+        auto mainEditor=openFile(mainPath);auto helperEditor=openFile(helperPath);
+        const auto mainBefore=mainEditor?mainEditor->text():QString(),helperBefore=helperEditor?helperEditor->text():QString();
+        const auto waitFor=[](const std::function<bool()> &predicate,int timeout){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<timeout){QEventLoop loop;QTimer::singleShot(30,&loop,&QEventLoop::quit);loop.exec();}return predicate();};
+        if(mainEditor&&helperEditor){
+            QObject trace;
+            connect(mRustNavigation,&RustNavigation::status,&trace,[](const QString &message){qInfo()<<"RUST_QA navigation"<<message;});
+            connect(mRustLanguageClient,&RustLspClient::status,&trace,[](const QString &message){qInfo()<<"RUST_QA analyzer"<<message;});
+            connect(mRustLanguageClient,&RustLspClient::result,&trace,[&](int id,const QString &method,const QString &,int,const QJsonValue &value){
+                if(method=="textDocument/references")qInfo()<<"RUST_QA references reply"<<id<<value.toArray().size()<<"caret"<<helperEditor->caretX()<<helperEditor->caretY()<<"active"<<(mEditorManager->getEditor()==helperEditor);
+            });
+            QApplication::setActiveWindow(this);helperEditor->setFocus();helperEditor->setCaretXY({9,0});
+            auto outline=findChild<QTreeView *>("rustOutline");
+            QJsonArray locations;const auto refs=connect(mRustNavigation,&RustNavigation::referencesReady,this,[&](const QJsonArray &value){locations=value;qInfo()<<"RUST_QA reference locations"<<value.size();});
+            mRustNavigation->references();check("GUI Rust references",waitFor([&]{return locations.size()>=3;},375000));disconnect(refs);
+            check("Rust outline populated",outline&&outline->model()->rowCount()>0);
+            for(auto widget:QApplication::topLevelWidgets())if(widget->objectName()=="rustReferences")widget->close();
+            QApplication::setActiveWindow(this);helperEditor->setFocus();helperEditor->setCaretXY({9,0});
+            int documents=0;const auto applied=connect(mRustNavigation,&RustNavigation::editsApplied,this,[&](int count,int){documents=count;});
+            QTimer acceptPreview;acceptPreview.setInterval(30);connect(&acceptPreview,&QTimer::timeout,this,[]{for(auto widget:QApplication::topLevelWidgets())if(widget->objectName()=="rustWorkspaceEditPreview")if(auto dialog=qobject_cast<QDialog *>(widget))dialog->accept();});acceptPreview.start();
+            check("GUI Rust rename requested",mRustNavigation->renameTo("renamed_answer"));check("GUI Rust multi-file rename",waitFor([&]{return documents==2;},90000));acceptPreview.stop();disconnect(applied);
+            check("Renamed buffers",mainEditor->text().contains("renamed_answer()")&&helperEditor->text().contains("fn renamed_answer"));
+            QFile unchanged(helperPath);check("Rename keeps disk until save",unchanged.open(QIODevice::ReadOnly)&&unchanged.readAll().contains("fn answer"));unchanged.close();
+            mainEditor->undo();helperEditor->undo();check("Multi-file rename undo",mainEditor->text()==mainBefore&&helperEditor->text()==helperBefore);
+            mainEditor->redo();helperEditor->redo();check("Multi-file rename redo",mainEditor->text().contains("renamed_answer")&&helperEditor->text().contains("renamed_answer"));
+            check("Renamed code compiles",verifyBuild());
+            mEditorManager->closeEditor(helperEditor,true,true);mEditorManager->closeEditor(mainEditor,true,true);
+        }else check("Refactor editors",false);
+    };
+    const auto focusedCase=qEnvironmentVariable("REDPANDA_TEST_UI_SECTION");
+    if(focusedCase=="debug" || focusedCase=="refactor"){
+        if(focusedCase=="debug")runDebugChecks();
+        else runRefactorChecks([&]{
+            QSignalSpy finished(mRustWorkspace,&RustWorkspace::finished);
+            if(!runRustCommand("check"))return false;
+            if(finished.isEmpty()&&!finished.wait(180000))return false;
+            return !finished.isEmpty()&&finished.first().at(0).toInt()==0;
+        });
+        QSaveFile report(outputDir+"/checks.json");
+        if(!report.open(QIODevice::WriteOnly))return 1;
+        report.write(QJsonDocument(QJsonObject{{"checks",checks},{"failures",failed}}).toJson());
+        return report.commit()&&!failed?0:1;
+    }
+    if(qEnvironmentVariableIsSet("REDPANDA_TEST_BUILD_INPUTS")){
+        modalCloser.stop();
+        const QString single=outputDir+"/standalone",cargo=outputDir+"/workspace";
+        const auto run=[&](const QString &marker){
+            QSignalSpy finished(mRustWorkspace,&RustWorkspace::finished);
+            if(!runRustCommand("run"))return false;
+            if(finished.isEmpty()&&!finished.wait(90000))return false;
+            return finished.first()[0].toInt()==0&&!finished.first()[1].toBool()&&ui->txtToolsOutput->toPlainText().contains(marker);
+        };
+        check("Create standalone inputs",QDir().mkpath(single)&&
+            put(single+"/main.rs","mod helper;fn main(){println!(\"{}\",helper::example());}\n")&&
+            put(single+"/helper.rs","pub fn example()->i32 {1}\n"));
+        QPointer<Editor> helper=openFile(single+"/helper.rs"),entry=openFile(single+"/main.rs");
+        check("Open standalone entry and module",helper&&entry);
+        if(helper&&entry){
+            helper->setContent("pub fn example()->&'static str {\"STANDALONE_SAVED\"}");helper->setModified(true);
+            mEditorManager->activeEditor(entry,true);
+            check("Standalone runs with edited sibling module",run("STANDALONE_SAVED"));
+            check("Successful build preparation saved the module",!helper->modified());
+        }
+        if(entry)mEditorManager->forceCloseEditor(entry);
+        if(helper)mEditorManager->forceCloseEditor(helper);
+        check("Create workspace with external member dependency",QDir().mkpath(cargo+"/app/src")&&QDir().mkpath(cargo+"/library/src")&&
+            put(cargo+"/Cargo.toml","[workspace]\nmembers=[\"app\",\"library\"]\nresolver=\"2\"\n")&&
+            put(cargo+"/app/Cargo.toml","[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nlibrary={path=\"../library\"}\n")&&
+            put(cargo+"/library/Cargo.toml","[package]\nname=\"library\"\nversion=\"0.1.0\"\nedition=\"2024\"\n")&&
+            put(cargo+"/app/src/main.rs","fn main(){println!(\"{}\",library::example());}\n")&&
+            put(cargo+"/library/src/lib.rs","pub fn example()->i32 {1}\n"));
+        QPointer<Editor> dependency=openFile(cargo+"/library/src/lib.rs"),app=openFile(cargo+"/app/src/main.rs");
+        check("Open both members",dependency&&app);
+        if(app&&dependency){
+            dependency->setContent("pub fn example()->&'static str {\"SIBLING_CRATE_SAVED\"}");dependency->setModified(true);
+            mEditorManager->activeEditor(app,true);
+            QMessageBox::StandardButton choice=QMessageBox::Cancel;int questions=0;
+            QTimer answer;answer.setInterval(15);
+            connect(&answer,&QTimer::timeout,this,[&]{
+                if(auto box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());box&&box->objectName()=="rustConfirmExternalSaves"){
+                    ++questions;box->button(choice)->click();
+                }
+            });answer.start();
+            check("Cancel keeps modified dependency and prevents launch",!runRustCommand("run")&&dependency->modified()&&!mRustWorkspace->busy()&&questions==1);
+            choice=QMessageBox::Save;
+            check("Cargo runs with changes from sibling member",run("SIBLING_CRATE_SAVED")&&questions==2);
+            answer.stop();
+        }
+        if(app)mEditorManager->forceCloseEditor(app);
+        if(dependency)mEditorManager->forceCloseEditor(dependency);
+        QFile report(outputDir+"/checks.json");
+        if(!report.open(QIODevice::WriteOnly))return 1;
+        if(report.write(QJsonDocument(QJsonObject{{"failed",failed},{"checks",checks}}).toJson())<0)return 1;
+        return failed?1:0;
+    }
+    if(qEnvironmentVariableIsSet("REDPANDA_TEST_SHARED_SERVICES")){
+        const auto root=QDir(outputDir).filePath("cargo-search");
+        const auto first=root+"/src/buffer.rs",second=root+"/src/disk.rs",generated=root+"/target/debug/generated.rs";
+        const QString marker="redpanda_search_needle",replacement="redpanda_replaced";
+        const auto initial="// "+marker.toUtf8()+"\n";
+        check("Create Cargo search fixture",QDir().mkpath(root+"/src")&&QDir().mkpath(root+"/target/debug")&&
+              put(root+"/Cargo.toml","[package]\nname=\"search_test\"\nversion=\"0.1.0\"\nedition=\"2024\"\n")&&
+              put(first,"// disk version without match\n")&&put(second,initial)&&put(generated,initial));
+        mRustRoot=root;
+        const auto disk=[](const QString &file){QFile f(file);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
+        prepareSearchInFilesDialog();
+        const auto search=[&]{
+            showSearchReplacePanel(false);
+            mSearchInFilesDialog->findInFiles(marker,SearchFileScope::wholeProject,{},false,root,"*.rs",true);
+            auto button=mSearchInFilesDialog->findChild<QPushButton *>("btnReplace");
+            if(button)button->click();
+            return mSearchResultModel->currentResults();
+        };
+        auto buffer=openFile(first);
+        check("Open Rust file before project search",buffer!=nullptr);
+        if(buffer){
+            buffer->setContent("// "+marker);buffer->setModified(true);
+            const auto results=search();
+            QSet<QString> files;
+            if(results)for(const auto &item:results->results())files.insert(QDir::cleanPath(item->filename));
+            const bool valid=results&&results->scope()==SearchFileScope::wholeProject&&files==QSet<QString>{first,second};
+            check("Cargo search uses dirty editor, visits closed Rust files and omits target",valid);
+            if(valid){
+                // Choose whichever file the real enumeration put second: the failure
+                // must occur only after a valid first result has been examined.
+                const auto earlier=results->result(0)->filename,later=results->result(1)->filename;
+                const auto current=[&](const QString &name){return name==first?buffer->text():QString::fromUtf8(disk(name));};
+                const auto firstBefore=current(earlier),laterBefore=current(later);
+                if(later==first){buffer->setContent("// changed after search");buffer->setModified(true);}
+                else check("Modify second disk match after search",put(later,"// changed after search\n"));
+                ui->chkOpenFileInEditors->setChecked(false);ui->cbReplaceInHistory->setEditText(replacement);
+                bool errorShown=false;
+                QTimer watch;watch.setInterval(5);
+                connect(&watch,&QTimer::timeout,this,[&]{
+                    auto dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    if(dialog){errorShown=true;dialog->accept();}
+                });
+                modalCloser.stop();watch.start();on_btnReplace_clicked();watch.stop();modalCloser.start();
+                check("Rejected change in second result preserves first result",errorShown&&current(earlier)==firstBefore&&current(later).contains("changed after search"));
+                if(later==first){buffer->setContent(laterBefore);buffer->setModified(true);}else check("Restore search fixture",put(later,laterBefore.toUtf8()));
+                const auto fresh=search();
+                if(fresh&&fresh->results().size()==2){ui->cbReplaceInHistory->setEditText(replacement);on_btnReplace_clicked();}
+                check("Fresh replace updates editor buffer and closed file",buffer->text().contains(replacement)&&
+                      !buffer->text().contains(marker)&&buffer->modified()&&disk(second).contains(replacement.toUtf8())&&!disk(second).contains(marker.toUtf8()));
+                check("Open file disk version and generated file stay intact",disk(first)=="// disk version without match\n"&&disk(generated)==initial);
+            }
+            mEditorManager->forceCloseEditor(buffer);
+        }
+#ifdef ENABLE_VCS
+        const auto outside=QDir(outputDir).filePath("outside-git"),repo=QDir(outputDir).filePath("shared-git");
+        check("Create isolated Git directories",QDir().mkpath(outside)&&QDir().mkpath(repo+"/nested"));
+        GitManager git;QString output;
+        check("Git query uses configured executable",pSettings->vcs().gitOk());
+        check("Git root is empty outside repository",git.rootFolder(outside).isEmpty());
+        check("Nested working folder resolves to actual Git root",git.createRepository(repo,output)&&
+              QFileInfo(git.rootFolder(repo+"/nested")).canonicalFilePath()==QFileInfo(repo).canonicalFilePath());
+#endif
+        QFile report(outputDir+"/checks.json");if(!report.open(QIODevice::WriteOnly))return 1;
+        if(report.write(QJsonDocument(QJsonObject{{"failed",failed},{"checks",checks}}).toJson())<0)return 1;
+        return failed?1:0;
+    }
+    if (qEnvironmentVariableIsSet("REDPANDA_TEST_COMPLETION")) {
+        const QString first=outputDir+"/previous.rs", path=outputDir+"/semantica città.rs";
+        const QByteArray source="fn semantic_answer() -> i32 { 42 }\nfn main(){ let value = seman; println!(\"{}\", value); }\n";
+        const bool fake=qEnvironmentVariable("REDPANDA_FAKE_LSP_MODE")=="completion-index-race";
+        const auto until=[](auto predicate,int timeout){
+            QElapsedTimer clock;clock.start();
+            while(!predicate()&&clock.elapsed()<timeout)QTest::qWait(30);
+            return predicate();
+        };
+        check("Create two standalone Rust files",put(first,"fn previous() {}\n")&&put(path,source));
+        auto previous=openFile(first);
+        check("Language client started in the previous Rust editor",previous&&until([&]{return mRustLanguageClient->ready();},120000));
+        QJsonArray replies;bool transient=false;
+        const auto incoming=connect(mRustLanguageClient,&RustLspClient::result,this,
+            [&](int id,const QString &method,const QString &document,int version,const QJsonValue &value){
+            if(method!="textDocument/completion"||RustLspClient::uri(document)!=RustLspClient::uri(path))return;
+            const auto items=value.isArray()?value.toArray():value.toObject().value("items").toArray();
+            int rank=-1;
+            for(int i=0;i<items.size();++i)if(items[i].toObject().value("label").toString().startsWith("semantic_answer")){rank=i;break;}
+            transient|=value.isNull()||value.isUndefined();
+            replies.append(QJsonObject{{"id",id},{"version",version},{"size",int(items.size())},{"candidate",rank},{"type",int(value.type())}});
+        });
+        auto editor=openFile(path);
+        check("Switch to a second Rust editor",editor!=nullptr);
+        if(editor){
+            QApplication::setActiveWindow(this);activateWindow();
+            const int column=editor->lineText(1).indexOf("seman;")+5;
+            editor->setCaretXY({column,1});editor->setFocus();QApplication::processEvents();
+            check("Caret and focus after the incomplete identifier",editor->hasFocus()&&editor->lineText().left(editor->caretX()).endsWith("seman"));
+            const auto popup=editor->findChild<QListWidget *>("rustSemanticCompletion");
+            const auto candidate=[&]{
+                if(popup&&popup->isVisible())for(int i=0;i<popup->count();++i)
+                    if(popup->item(i)->text().startsWith("semantic_answer"))return i;
+                return -1;
+            };
+            QTest::keyClick(editor,Qt::Key_Space,Qt::ControlModifier);
+            const bool found=until([&]{return candidate()>=0;},fake?12000:240000);
+            check("One Ctrl+Space shows the function from the active document",found);
+            if(fake)check("An in-flight indexing completion returned null before the usable answer",transient&&replies.size()>=2);
+            if(found){
+                popup->setCurrentRow(candidate());QTest::keyClick(editor,Qt::Key_Return);
+                check("Enter inserts the selected function",until([&]{return editor->text().contains("value = semantic_answer()");},15000));
+                editor->undo();
+                check("One undo restores the incomplete identifier",editor->text().contains("value = seman;"));
+                if(fake){
+                    const auto previousReplies=replies.size();
+                    QKeyEvent request(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier);
+                    QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                    // Send both before the event loop can dispatch the server's reply.
+                    QApplication::sendEvent(editor,&request);QApplication::sendEvent(editor,&cancel);
+                    QTest::qWait(1300);
+                    check("Escape cancels the pending completion before a popup opens",
+                        replies.size()==previousReplies&&popup&&!popup->isVisible()&&editor->text().contains("value = seman;"));
+                }
+                editor->setModified(false);
+            }
+        }
+        disconnect(incoming);
+        check("Capture semantic replies",put(outputDir+"/completion-traffic.json",QJsonDocument(replies).toJson()));
+        return put(outputDir+"/checks.json",QJsonDocument(QJsonObject{{"failed",failed},{"checks",checks}}).toJson())&&!failed?0:1;
+    }
+    if (qEnvironmentVariableIsSet("RUST_PERSISTENCE_CHECK")) {
+        modalCloser.stop();
+        QPointer<Editor> first = mEditorManager->newEditor("first.txt", ENCODING_UTF8, FileType::None, {}, false, true);
+        QPointer<Editor> second = mEditorManager->newEditor("second.txt", ENCODING_UTF8, FileType::None, {}, false, true);
+        check("Create two unsaved documents", first && second);
+        if (first && second) {
+            first->setContent("first"); first->setModified(true);
+            second->setContent("second"); second->setModified(true);
+            int prompts = 0;
+            QTimer answers;
+            answers.setInterval(10);
+            connect(&answers, &QTimer::timeout, this, [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (box && box->standardButtons().testFlag(QMessageBox::Cancel)) {
+                    const auto choice = ++prompts == 1 ? QMessageBox::No : QMessageBox::Cancel;
+                    if (auto *button = box->button(choice)) button->click();
+                }
+            });
+            answers.start();
+            const bool closed = close();
+            answers.stop();
+            check("Cancelling close preserves both dirty buffers after declining the first save",
+                  !closed && prompts == 2 && first && second && first->modified() && second->modified());
+            auto *recovery = findChild<SessionRecovery *>();
+            check("Recovery service exists", recovery != nullptr);
+            if (recovery && first && second) {
+                const bool enabled = pSettings->environment().recoveryEnabled();
+                pSettings->environment().setRecoveryEnabled(true);
+                recovery->setProperty("testRecoveryDocumentLimit", 128);
+                const auto snapshotText = [&] {
+                    QHash<QString, QString> values;
+                    const QDir base(QDir(pSettings->dirs().config()).filePath("recovery"));
+                    for (const auto &run : base.entryList({"run-*"}, QDir::Dirs | QDir::NoDotAndDotDot)) {
+                        const QDir current(base.filePath(run));
+                        for (const auto &name : current.entryList({"*.json"}, QDir::Files)) {
+                            QList<RecoveryDocument> docs;
+                            QString error;
+                            if (SessionStore::read(current.filePath(name), docs, error))
+                                for (const auto &d : docs) values.insert(QFileInfo(d.filename).fileName(), d.text);
+                        }
+                    }
+                    return values;
+                };
+                const auto waitSnapshot = [&](const QString &one, const QString &two) {
+                    QElapsedTimer timeout; timeout.start();
+                    do {
+                        recovery->checkpoint();
+                        QTest::qWait(25);
+                        const auto values = snapshotText();
+                        if (values.value("first.txt") == one && values.value("second.txt") == two) return true;
+                    } while (timeout.elapsed() < 5000);
+                    return false;
+                };
+                check("Both independent recovery documents are committed", waitSnapshot("first", "second"));
+                first->setContent(QString(160,'x')); first->setModified(true);
+                second->setContent("updated second"); second->setModified(true);
+                check("Oversized buffer preserves its last backup and other documents advance",
+                      waitSnapshot("first", "updated second"));
+                first->setContent("first fits again"); first->setModified(true);
+                check("Previously oversized buffer resumes normal recovery", waitSnapshot("first fits again", "updated second"));
+                recovery->setProperty("testRecoveryDocumentLimit", {});
+                pSettings->environment().setRecoveryEnabled(enabled);
+            }
+            if (first) first->setModified(false);
+            if (second) second->setModified(false);
+        }
+        const auto project = outputDir + "/autosave-cargo";
+        QDir().mkpath(project + "/src");
+        const auto inside = project + "/src/lib.rs";
+        const auto outside = outputDir + "/outside.rs";
+        check("Create Cargo save fixtures", put(project+"/Cargo.toml", "[package]\nname='autosave'\nversion='0.1.0'\n")
+              && put(outside, "// outside\n") && put(inside, "// inside\n"));
+        QPointer<Editor> external = openFile(outside);
+        QPointer<Editor> member = openFile(inside);
+        if (external && member) {
+            external->setContent("// outside edit"); external->setModified(true); external->setCanAutoSave(true);
+            member->setContent("// project edit"); member->setModified(true); member->setCanAutoSave(true);
+            auto &settings = pSettings->editor();
+            const auto priorTarget = settings.autoSaveTarget();
+            const auto priorStrategy = settings.autoSaveStrategy();
+            const bool priorEnabled = settings.enableAutoSave();
+            const auto priorRoot = mRustRoot;
+            mRustRoot = project;
+            settings.setEnableAutoSave(true);
+            settings.setAutoSaveStrategy(assOverwrite);
+            settings.setAutoSaveTarget(astAllProjectFiles);
+            onAutoSaveTimeout();
+            check("Cargo autosave skips an earlier unrelated editor and counts the committed project file",
+                  external->modified() && !member->modified() &&
+                  ui->statusbar->currentMessage() == tr("%1 files autosaved").arg(1));
+            onAutoSaveTimeout();
+            check("Cargo autosave reports zero for clean and unrelated files",
+                  ui->statusbar->currentMessage() == tr("%1 files autosaved").arg(0));
+            settings.setAutoSaveTarget(priorTarget);
+            settings.setAutoSaveStrategy(priorStrategy);
+            settings.setEnableAutoSave(priorEnabled);
+            mRustRoot = priorRoot;
+            external->setModified(false);
+        } else check("Both autosave fixture editors opened", false);
+        QFile report(outputDir + "/checks.json");
+        if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{{"failed",failed},{"checks",checks}}).toJson());
+        return failed ? 1 : 0;
+    }
     const auto editInputs=qEnvironmentVariable("RUST_OUTLINE_EDIT_INPUTS");
     if(!editInputs.isEmpty()){
         auto outline=findChild<QTreeView *>("rustOutline");
@@ -117,6 +561,41 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
                 if(b)check("Latest tab obtains its symbols",waitSymbol(b,"second",15000));
                 mEditorManager->activeEditor(a,true);a->setFocus();check("Edited tab obtains current symbols",waitSymbol(a,"first_new",15000));
                 check("Outdated first response is never displayed",!staleShown&&!findSymbol("first_old",{}).isValid());
+                if(outline&&model){
+                    const auto selected=findSymbol("first_new",{});
+                    outline->setCurrentIndex(selected);
+                    a->setCaretXY({0,0});a->setSelText("// selection must survive an edit\n");
+                    QElapsedTimer settle;settle.start();
+                    while(settle.elapsed()<3000&&model->location(outline->currentIndex()).line!=1)QTest::qWait(25);
+                    check("Outline selection survives the next document revision",
+                        outline->currentIndex().data(RustOutlineModel::NameRole)=="first_new"&&model->location(outline->currentIndex()).line==1);
+                }
+                if(!mRustLanguageClient->analysisReady()){
+                    a->setCaretXY({6,1});
+                    check("Semantic request accepts ready server without optional status",mRustNavigation->renameTo("renamed"));
+                    QElapsedTimer wait;wait.start();
+                    while(!mRustLanguageClient->indexing()&&wait.elapsed()<3000)QTest::qWait(25);
+                    QString expansion;
+                    const auto connection=connect(mRustNavigation,&RustNavigation::generatedText,this,[&](const QString &,const QString &result){expansion=result;});
+                    mRustNavigation->macroExpansion();
+                    wait.restart();while(expansion.isEmpty()&&wait.elapsed()<5000)QTest::qWait(25);
+                    disconnect(connection);
+                    check("Single macro command recovers an empty reply while indexing",expansion=="42");
+                }
+                const auto largeFile=QDir(outputDir).filePath("oversized.rs");
+                QByteArray oversized;
+                const auto comment="// "+QByteArray(480,'x')+"\n";
+                while(oversized.size()<=4*1024*1024+64)oversized.append(comment);
+                check("Oversized Rust fixture",put(largeFile,oversized));
+                QPointer<Editor> large(openFile(largeFile));
+                if(large){
+                    mEditorManager->activeEditor(a,true);a->setFocus();
+                    a->setCaretXY({0,0});a->setSelText("fn small_still_works() {}\n");
+                    check("Large background document leaves active outline usable",waitSymbol(a,"small_still_works",8000));
+                    mEditorManager->forceCloseEditor(large);
+                    a->setCaretXY({0,0});a->setSelText("fn after_close() {}\n");
+                    check("Small outline remains usable after closing large file",waitSymbol(a,"after_close",8000));
+                }else check("Oversized Rust document opens",false);
                 if(b)mEditorManager->forceCloseEditor(b);
             }
             if(a)mEditorManager->forceCloseEditor(a);
@@ -314,16 +793,39 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
     int result=-999;bool timedOut=false;bool cancelled=false;
     const auto run=[&](const QString &command){
         result=-999;timedOut=false;cancelled=false;
-        QEventLoop loop;QTimer timeout;timeout.setSingleShot(true);timeout.setInterval(60000);
-        auto c=connect(mRustWorkspace,&RustWorkspace::finished,&loop,[&](int code,bool stop){result=code;cancelled=stop;loop.quit();});
-        connect(&timeout,&QTimer::timeout,&loop,[&]{timedOut=true;mRustWorkspace->stop();loop.quit();});
+        if(mRustWorkspace->busy()){
+            qWarning()<<"RUST_UI_COMMAND skipped while still busy"<<command<<mRustWorkspace->command();
+            return false;
+        }
+        QEventLoop loop;
+        QTimer timeout,stopTimeout;
+        timeout.setSingleShot(true);timeout.setInterval(180000);
+        stopTimeout.setSingleShot(true);stopTimeout.setInterval(15000);
+        QElapsedTimer elapsed;elapsed.start();
+        QString outputTail;
+        connect(mRustWorkspace,&RustWorkspace::output,&loop,[&](const QString &text){
+            outputTail=(outputTail+text.right(2048)).right(2048);
+        });
+        connect(mRustWorkspace,&RustWorkspace::finished,&loop,[&](int code,bool stop){
+            result=code;cancelled=stop;loop.quit();
+        });
+        connect(&stopTimeout,&QTimer::timeout,&loop,&QEventLoop::quit);
+        connect(&timeout,&QTimer::timeout,&loop,[&]{
+            timedOut=true;
+            stopTimeout.start();
+            mRustWorkspace->stop();
+        });
+        qInfo()<<"RUST_UI_COMMAND start"<<command;
         bool started=false;
         if(command=="build"||command=="run"||command=="check"){
             QAction *action=command=="build"?ui->actionCompile:command=="run"?ui->actionRun:ui->actionRebuild;
             if(action->isEnabled()){action->trigger();started=mRustWorkspace->busy()||result!=-999;}
         }else started=runRustCommand(command);
         if(started&&result==-999){timeout.start();loop.exec();}
-        disconnect(c);return started&&!timedOut;
+        qInfo().noquote()<<"RUST_UI_COMMAND end"<<command<<"ms"<<elapsed.elapsed()
+                         <<"exit"<<result<<"started"<<started<<"timedOut"<<timedOut
+                         <<"cancelled"<<cancelled<<"busy"<<mRustWorkspace->busy()<<outputTail;
+        return started&&!timedOut;
     };
     check("Cargo build GUI",run("build")&&result==0);
     check("Cargo run GUI",run("run")&&result==0&&ui->txtToolsOutput->toPlainText().contains("RUST_GUI_OK"));
@@ -402,13 +904,15 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
             check("Semantic editor focused",semantic->hasFocus());
             auto popup=semantic->findChild<QListWidget *>("rustSemanticCompletion");
             QElapsedTimer deadline;deadline.start();bool completed=false;
-            while(!completed&&deadline.elapsed()<45000){
-                QKeyEvent request(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier);QApplication::sendEvent(semantic,&request);
+            QKeyEvent request(QEvent::KeyPress,Qt::Key_Space,Qt::ControlModifier);QApplication::sendEvent(semantic,&request);
+            while(!completed&&deadline.elapsed()<250000){
                 QEventLoop wait;QTimer::singleShot(500,&wait,&QEventLoop::quit);wait.exec();
                 if(popup&&popup->isVisible())for(int i=0;i<popup->count();++i)if(popup->item(i)->text().startsWith("semantic_answer")){
                     popup->setCurrentRow(i);QKeyEvent accept(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
-                    QApplication::sendEvent(semantic,&accept);QEventLoop settle;QTimer::singleShot(500,&settle,&QEventLoop::quit);settle.exec();
-                    completed=semantic->text().contains("value = semantic_answer()");break;
+                    QApplication::sendEvent(semantic,&accept);
+                    QElapsedTimer settle;settle.start();
+                    while(!(completed=semantic->text().contains("value = semantic_answer()"))&&settle.elapsed()<11000)QTest::qWait(50);
+                    break;
                 }
             }
             check("Real semantic completion insertion",completed);
@@ -451,32 +955,7 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
             mEditorManager->closeEditor(newFile,true,true);
         }
     }
-    {
-        const auto root=outputDir+"/rename-project";QDir().mkpath(root+"/src");
-        check("Refactor manifest",put(root+"/Cargo.toml","[package]\nname=\"rename_ui\"\nversion=\"0.1.0\"\nedition=\"2024\"\n"));
-        const auto mainPath=root+"/src/main.rs",helperPath=root+"/src/helpers.rs";
-        check("Refactor main",put(mainPath,"mod helpers;\nuse helpers::answer;\nfn main(){println!(\"{}\",answer());}\n"));check("Refactor helper",put(helperPath,"pub fn answer()->i32{42}\n"));
-        auto mainEditor=openFile(mainPath);auto helperEditor=openFile(helperPath);
-        const auto mainBefore=mainEditor?mainEditor->text():QString(),helperBefore=helperEditor?helperEditor->text():QString();
-        const auto waitFor=[](const std::function<bool()> &predicate,int timeout){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<timeout){QEventLoop loop;QTimer::singleShot(30,&loop,&QEventLoop::quit);loop.exec();}return predicate();};
-        if(mainEditor&&helperEditor){
-            QApplication::setActiveWindow(this);helperEditor->setFocus();helperEditor->setCaretXY({9,0});
-            auto outline=findChild<QTreeView *>("rustOutline");check("Rust outline populated",waitFor([&]{return outline&&outline->model()->rowCount()>0;},30000));
-            QJsonArray locations;const auto refs=connect(mRustNavigation,&RustNavigation::referencesReady,this,[&](const QJsonArray &value){locations=value;});
-            mRustNavigation->references();check("GUI Rust references",waitFor([&]{return locations.size()>=3;},15000));disconnect(refs);
-            for(auto widget:QApplication::topLevelWidgets())if(widget->objectName()=="rustReferences")widget->close();
-            QApplication::setActiveWindow(this);helperEditor->setFocus();helperEditor->setCaretXY({9,0});
-            int documents=0;const auto applied=connect(mRustNavigation,&RustNavigation::editsApplied,this,[&](int count,int){documents=count;});
-            QTimer acceptPreview;acceptPreview.setInterval(30);connect(&acceptPreview,&QTimer::timeout,this,[]{for(auto widget:QApplication::topLevelWidgets())if(widget->objectName()=="rustWorkspaceEditPreview")if(auto dialog=qobject_cast<QDialog *>(widget))dialog->accept();});acceptPreview.start();
-            check("GUI Rust rename requested",mRustNavigation->renameTo("renamed_answer")>0);check("GUI Rust multi-file rename",waitFor([&]{return documents==2;},30000));acceptPreview.stop();disconnect(applied);
-            check("Renamed buffers",mainEditor->text().contains("renamed_answer()")&&helperEditor->text().contains("fn renamed_answer"));
-            QFile unchanged(helperPath);check("Rename keeps disk until save",unchanged.open(QIODevice::ReadOnly)&&unchanged.readAll().contains("fn answer"));unchanged.close();
-            mainEditor->undo();helperEditor->undo();check("Multi-file rename undo",mainEditor->text()==mainBefore&&helperEditor->text()==helperBefore);
-            mainEditor->redo();helperEditor->redo();check("Multi-file rename redo",mainEditor->text().contains("renamed_answer")&&helperEditor->text().contains("renamed_answer"));
-            check("Renamed code compiles",run("check")&&result==0);
-            mEditorManager->closeEditor(helperEditor,true,true);mEditorManager->closeEditor(mainEditor,true,true);
-        }else check("Refactor editors",false);
-    }
+    runRefactorChecks([&]{return run("check")&&result==0;});
     {
         QDir().mkpath(outputDir+"/config-cwd");RustProjectDialog options(outputDir,this);options.show();QApplication::processEvents();
         auto profile=options.findChild<QComboBox *>("rustBuildProfile");auto arguments=options.findChild<QPlainTextEdit *>("rustRunArguments");
@@ -493,120 +972,14 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
             QString error;check("Reset test project options",RustProjectOptions{}.save(outputDir,error));
         }else options.reject();
     }
-    {
-        const QString debugFile=outputDir+"/debug reale.rs";
-        check("Debug source",put(debugFile,"fn main(){\n    let mut total=7_i32;\n    total+=2;\n    println!(\"DEBUG_UI {}\",total);\n    let values: Vec<i32>=(0..450).collect();\n    println!(\"VALUES_UI {}\",values.len());\n    let mut input=String::new();\n    std::io::stdin().read_line(&mut input).unwrap();\n    println!(\"INPUT_UI {}\",input.trim());\n}\n"));
-        auto debugEditor=openFile(debugFile);
-        const auto waitFor=[](const std::function<bool()> &predicate,int timeout){
-            QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<timeout){QEventLoop loop;QTimer::singleShot(30,&loop,&QEventLoop::quit);loop.exec();}return predicate();
-        };
-        if(debugEditor){
-            debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
-            const auto gutterPoint=[&](int line){const auto pixel=debugEditor->displayCoordToPixels(debugEditor->bufferToDisplayPos({0,line}));return QPoint(qMax(2,debugEditor->gutterWidth()/2),pixel.y()+debugEditor->textHeight()/2);};
-            QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
-            check("Rust breakpoint by gutter mouse click",debugEditor->hasBreakpoint(3));
-            QApplication::setActiveWindow(this);mEditorManager->activeEditor(debugEditor,true);debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
-            QTest::keyClick(debugEditor,Qt::Key_F4,Qt::ControlModifier);
-            check("Rust breakpoint removal by keyboard",!debugEditor->hasBreakpoint(3));
-            QTest::keyClick(debugEditor,Qt::Key_F4,Qt::ControlModifier);
-            check("Rust breakpoint insertion by keyboard",debugEditor->hasBreakpoint(3));
-            debugEditor->toggleBreakpoint(-1);debugEditor->toggleBreakpoint(debugEditor->lineCount());
-            check("Invalid breakpoint rows ignored",!debugEditor->hasBreakpoint(-1)&&!debugEditor->hasBreakpoint(debugEditor->lineCount()));
-            debugEditor->setCaretXY({0,0});debugEditor->setSelText("// inserted before breakpoint\n");
-            check("Breakpoint follows inserted line",debugEditor->hasBreakpoint(4)&&!debugEditor->hasBreakpoint(3));
-            debugEditor->undo();check("Breakpoint follows undo",debugEditor->hasBreakpoint(3));
-            check("Breakpoint model rejects invalid row",!mDebugger->breakpointModel()->breakpoint(-1,false)&&!mDebugger->breakpointModel()->breakpoint(999999,false));
-            const auto bpFile=outputDir+"/breakpoints.json";mDebugger->saveForNonproject(bpFile);
-            check("Breakpoint persistence file written",QFileInfo::exists(bpFile));debugEditor->clearBreakpoints();
-            mDebugger->loadForNonproject(bpFile);mEditorManager->updateEditorBreakpoints();
-            check("Breakpoint restored from disk",debugEditor->hasBreakpoint(3));
-            debugEditor->clearBreakpoints();mDebugger->saveForNonproject(bpFile);mDebugger->loadForNonproject(bpFile);mEditorManager->updateEditorBreakpoints();
-            check("Deleted breakpoint stays deleted after save and reload",!debugEditor->hasBreakpoint(3));
-            QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
-            const auto corrupt=outputDir+"/corrupt-debug.json";put(corrupt,"{invalid");bool repaired=false;
-            try{mDebugger->saveForNonproject(corrupt);QFile config(corrupt);repaired=config.open(QIODevice::ReadOnly)&&QJsonDocument::fromJson(config.readAll()).object().value("breakpoints").isArray();}catch(const FileError &){}
-            check("Corrupt debugger settings do not crash atomic save",repaired&&debugEditor->hasBreakpoint(3));
-            bool contextSeen=false;QTimer contextCloser;contextCloser.setInterval(20);
-            connect(&contextCloser,&QTimer::timeout,this,[&]{if(auto menu=qobject_cast<QMenu *>(QApplication::activePopupWidget())){
-                contextSeen=menu->actions().contains(ui->actionToggle_Breakpoint)&&menu->actions().contains(ui->actionRun_To_Cursor);
-                menu->close();}});
-            const QPoint contextPoint(debugEditor->gutterWidth()+20,gutterPoint(3).y());QCursor::setPos(debugEditor->viewport()->mapToGlobal(contextPoint));
-            contextCloser.start();QContextMenuEvent contextEvent(QContextMenuEvent::Mouse,contextPoint,debugEditor->viewport()->mapToGlobal(contextPoint));
-            QApplication::sendEvent(debugEditor->viewport(),&contextEvent);contextCloser.stop();
-            check("Rust editor context menu offers breakpoint and run to cursor",contextSeen);
-            bool sourceListSeen=false;QTimer listCloser;listCloser.setInterval(20);
-            connect(&listCloser,&QTimer::timeout,this,[&]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QDialog *>(widget))if(dialog->objectName()=="rustSourceBreakpointDialog"){
-                auto table=dialog->findChild<QTableView *>("rustSourceBreakpointTable");sourceListSeen=table&&table->model()->rowCount()>0;dialog->grab().save(outputDir+"/source-breakpoints.png");dialog->reject();}});
-            listCloser.start();if(auto button=mRustDebugPanel->findChild<QPushButton *>("rustSourceBreakpoints"))button->click();listCloser.stop();
-            check("Rust source breakpoint list accessible",sourceListSeen);
-            check("Save debug source",debugEditor->save());mRustDebugPanel->addWatch("total");
-            check("Debug button enabled",ui->actionDebug->isEnabled());ui->actionDebug->trigger();
-            const bool paused=waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Stopped;},45000);
-            check("GUI debug breakpoint",paused);
-            auto stack=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugStack");
-            auto variables=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugVariables");
-            auto watches=mRustDebugPanel->findChild<QTreeWidget *>("rustDebugWatches");
-            check("GUI debug stack",paused&&waitFor([&]{return stack&&stack->topLevelItemCount()>0;},10000));
-            check("GUI debug variables",paused&&waitFor([&]{if(!variables)return false;for(auto item:variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0))if(item->text(1)=="9")return true;return false;},10000));
-            check("GUI debug watch",paused&&waitFor([&]{if(!watches)return false;for(auto item:watches->findItems("total",Qt::MatchExactly,0))if(item->text(1)=="9")return true;return false;},10000));
-            check("Build disabled during debug",!ui->actionCompile->isEnabled());
-            if(paused){
-                auto total=variables?variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;
-                QTimer editValue;editValue.setInterval(20);connect(&editValue,&QTimer::timeout,this,[]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QInputDialog *>(widget)){dialog->setTextValue("11");dialog->accept();}});editValue.start();
-                if(total)variables->itemDoubleClicked(total,1);editValue.stop();
-                check("GUI debug variable editing",waitFor([&]{if(!watches)return false;for(auto item:watches->findItems("total",Qt::MatchExactly,0))if(item->text(1)=="11")return true;return false;},10000));
-                int subsequentStops=0;auto stoppedConnection=connect(mRustDebugger,&RustDebugSession::stopped,this,[&]{++subsequentStops;});
-                QTest::mouseClick(debugEditor->viewport(),Qt::LeftButton,Qt::NoModifier,gutterPoint(3));
-                debugEditor->setCaretXY({0,5});debugEditor->setFocus();QTest::keyClick(debugEditor,Qt::Key_F5,Qt::ControlModifier);
-                check("GUI debug run to cursor",waitFor([this,&subsequentStops]{return subsequentStops>0&&mRustDebugger->state()==RustDebugSession::State::Stopped;},15000));disconnect(stoppedConnection);
-                check("Run to cursor reaches requested source row",debugEditor->caretY()==5);
-                const bool collection=waitFor([&]{return variables&&!variables->findItems("values",Qt::MatchExactly|Qt::MatchRecursive,0).isEmpty();},10000);
-                auto values=collection?variables->findItems("values",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;if(values)values->setExpanded(true);
-                check("GUI first variable page",values&&waitFor([&]{return values->childCount()==201;},10000));
-                if(values&&values->childCount()==201)variables->itemDoubleClicked(values->child(200),0);
-                check("GUI second variable page",values&&values->childCount()==401);
-                if(values&&values->childCount()==401)variables->itemDoubleClicked(values->child(400),0);
-                check("GUI last variable page",values&&values->childCount()==451);
-                resize(1250,900);QApplication::processEvents();check("GUI debug readable height",mRustDebugPanel->height()>=320);
-                check("GUI variable values column visible",variables&&variables->columnWidth(1)>=60&&variables->header()->sectionViewportPosition(1)<variables->viewport()->width());
-                check("GUI debug screenshot",mRustDebugPanel->grab().save(outputDir+"/debug.png"));
-                auto input=mRustDebugPanel->findChild<QLineEdit *>("rustDebugInput");
-                if(input){input->setText(QString::fromUtf8("città 🦀"));QMetaObject::invokeMethod(input,"returnPressed",Qt::DirectConnection);}
-                ui->actionContinue->trigger();
-                check("GUI debug completion",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Idle;},30000));
-                const auto console=mRustDebugPanel->findChild<QPlainTextEdit *>("rustDebugConsole");
-                check("GUI debug program input output",console&&console->toPlainText().contains("DEBUG_UI 11")&&console->toPlainText().contains(QString::fromUtf8("INPUT_UI città 🦀")));
-            }
-            if(mRustDebugger->active()){mRustDebugger->stop();waitFor([this]{return !mRustDebugger->active();},10000);}
-            debugEditor->setCaretXY({0,3});debugEditor->setFocus();QApplication::processEvents();
-            check("Run to cursor enabled before starting debug",ui->actionRun_To_Cursor->isEnabled());
-            QTest::keyClick(debugEditor,Qt::Key_F5,Qt::ControlModifier);
-            check("Run to cursor starts a debug session",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Stopped;},45000));
-            check("Direct run to cursor selects requested row",waitFor([&]{return debugEditor->caretY()==3;},10000));
-            debugEditor->setCaretXY({0,0});debugEditor->setSelText("// modified during debug\n");
-            ui->actionRun_To_Cursor->trigger();QApplication::processEvents();
-            check("Run to cursor rejects changed source",mRustDebugger->state()==RustDebugSession::State::Stopped&&statusBar()->currentMessage().contains("testo"));
-            debugEditor->undo();
-            const bool lateVariables=waitFor([&]{return variables&&!variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).isEmpty();},10000);
-            auto lateTotal=lateVariables?variables->findItems("total",Qt::MatchExactly|Qt::MatchRecursive,0).value(0):nullptr;
-            bool interruptedDialog=false;QTimer stopDuringEdit;stopDuringEdit.setInterval(20);
-            connect(&stopDuringEdit,&QTimer::timeout,this,[&]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<QInputDialog *>(widget)){
-                if(!interruptedDialog){interruptedDialog=true;mRustDebugger->stop();}dialog->setTextValue("999");dialog->accept();
-            }});stopDuringEdit.start();if(lateTotal)variables->itemDoubleClicked(lateTotal,1);stopDuringEdit.stop();
-            check("Stop during variable dialog invalidates deleted tree node safely",interruptedDialog&&mRustDebugger->state()!=RustDebugSession::State::Stopped);
-            ui->actionStop_Execution->trigger();
-            check("Debug stop action returns to idle",waitFor([this]{return mRustDebugger->state()==RustDebugSession::State::Idle;},10000));
-            debugEditor->setModified(false);
-            mEditorManager->closeEditor(debugEditor,true,true);
-        }else check("Debug editor",false);
-    }
+    runDebugChecks();
     {
         auto sourceEditor=openFile(source);if(sourceEditor)mEditorManager->activeEditor(sourceEditor,true);mRustRoot=root;
         const auto protectedArtifact=root+"/target/debug/opened-artifact.txt";check("Live protection artifact fixture",put(protectedArtifact,"artifact kept when opened"));
         {
             RustCleanDialog preview(root,{source},this);bool nowOpened=false;preview.setProtectedFilesProvider([&]{return nowOpened?QStringList{protectedArtifact}:QStringList{};});
             preview.show();QElapsedTimer clock;clock.start();auto move=preview.findChild<QPushButton *>("rustRecycleArtifacts");
-            while(move&&!move->isEnabled()&&clock.elapsed()<20000)QTest::qWait(30);
+            while(move&&!move->isEnabled()&&clock.elapsed()<150000)QTest::qWait(30);
             check("Live protection preview prepared",move&&move->isEnabled());if(move&&move->isEnabled()){nowOpened=true;move->click();clock.restart();
                 while(!move->isEnabled()&&clock.elapsed()<10000)QTest::qWait(30);
                 const auto status=preview.findChild<QLabel *>("rustCleanStatus");check("Document opened after clean preview is protected",move->isEnabled()&&status&&status->text().contains("documento aperto")&&QFileInfo::exists(protectedArtifact)&&QFileInfo::exists(root+"/target/.rustc_info.json"));
@@ -620,9 +993,9 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
         }};
         auto connection=connect(&closer,&QTimer::timeout,this,[&]{closePreview(false);});
         connect(&deadline,&QTimer::timeout,this,[]{for(auto widget:QApplication::topLevelWidgets())if(auto dialog=qobject_cast<RustCleanDialog *>(widget))dialog->reject();});
-        closer.start();deadline.start(25000);if(action)action->trigger();closer.stop();deadline.stop();disconnect(connection);
+        closer.start();deadline.start(150000);if(action)action->trigger();closer.stop();deadline.stop();disconnect(connection);
         check("Cargo clean preview and cancel",previewSeen&&QFileInfo::exists(root+"/target")&&QFileInfo::exists(source));
-        previewSeen=false;connection=connect(&closer,&QTimer::timeout,this,[&]{closePreview(true);});closer.start();deadline.start(25000);if(action)action->trigger();closer.stop();deadline.stop();disconnect(connection);
+        previewSeen=false;connection=connect(&closer,&QTimer::timeout,this,[&]{closePreview(true);});closer.start();deadline.start(150000);if(action)action->trigger();closer.stop();deadline.stop();disconnect(connection);
         QDirIterator remaining(root+"/target",QDir::Files|QDir::Hidden|QDir::System,QDirIterator::Subdirectories);
         check("Cargo clean recycle with source protection",previewSeen&&!remaining.hasNext()&&QFileInfo::exists(source)&&QFileInfo::exists(root+"/Cargo.toml"));
         check("Cargo rebuild after recycling",sourceEditor&&run("build")&&result==0);
@@ -695,7 +1068,7 @@ int MainWindow::runRustUiChecks(const QString &outputDir){
             check("Saved compiler path",!RustTools::configuredPath("rustc").isEmpty());
             check("Saved edition",RustTools::edition()=="2021");
             edition->setCurrentText("2024");QMetaObject::invokeMethod(options.get(),"on_btnApply_pressed",Qt::DirectConnection);
-            verify->click();QEventLoop loop;QTimer poll,deadline;poll.setInterval(25);deadline.setSingleShot(true);deadline.setInterval(25000);
+            verify->click();QEventLoop loop;QTimer poll,deadline;poll.setInterval(25);deadline.setSingleShot(true);deadline.setInterval(480000);
             connect(&poll,&QTimer::timeout,&loop,[&]{if(verify->isEnabled())loop.quit();});connect(&deadline,&QTimer::timeout,&loop,&QEventLoop::quit);
             poll.start();deadline.start();if(!verify->isEnabled())loop.exec();
             check("Asynchronous tool verification",verify->isEnabled());

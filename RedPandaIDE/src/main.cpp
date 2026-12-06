@@ -310,10 +310,14 @@ int main(int argc, char *argv[])
     QDir startupDir = QDir::current();
     ExternalResource resource;
 
+    bool firstRun;
+    const QString settingFilename = getSettingFilename(QString(), firstRun);
+    if (settingFilename.isEmpty())
+        return -1;
+    Diagnostics::install(QFileInfo(settingFilename).absoluteDir().filePath("diagnostics.log"));
+    auto restoreMessageHandler = finally([] { Diagnostics::uninstall(); });
     QLockFile lockFile(QDir::tempPath()+QDir::separator()+"RedPandaRustStartUp.lock");
     {
-        bool firstRun;
-        QString settingFilename = getSettingFilename(QString(), firstRun);
         bool openInSingleInstance = false;
         if (!settingFilename.isEmpty() && !firstRun) {
             QSettings envSetting(settingFilename,QSettings::IniFormat);
@@ -347,15 +351,9 @@ int main(int argc, char *argv[])
     }
     //Translation must be loaded first
     QTranslator trans,transQt,transUtils;
-    bool firstRun;
-    QString settingFilename = getSettingFilename(QString(), firstRun);
     if (!usePortableConfigPath()) {
         QStringList documentLocations = QStandardPaths::standardLocations(QStandardPaths::DocumentsLocation);
         QDir::setCurrent(documentLocations.first());
-    }
-    if (settingFilename.isEmpty()) {
-        lockFile.unlock();
-        return -1;
     }
     QString language;
     {
@@ -415,8 +413,6 @@ int main(int argc, char *argv[])
                 if (!message->parentWidget() && message->standardButtons().testFlag(QMessageBox::No) && message->button(QMessageBox::No)) message->button(QMessageBox::No)->click();
         });
         pSettings->load();
-        Diagnostics::install(QDir(pSettings->dirs().config()).filePath("diagnostics.log"));
-        auto restoreMessageHandler = finally([] { Diagnostics::uninstall(); });
         if (firstRun) {
             setTheme("system");
             pSettings->editor().setDefaultEncoding("UTF-8");

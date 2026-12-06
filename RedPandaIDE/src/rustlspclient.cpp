@@ -5,6 +5,8 @@
 #include "rustworkspace.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QStringConverter>
 #include <QUrl>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -20,7 +22,14 @@ namespace {
 constexpr qint64 MaxFrame=16*1024*1024;
 constexpr qsizetype MaxDocument=4*1024*1024; // UTF-16 units
 constexpr qsizetype MaxDocuments=128;
-QString absolute(const QString &path){return QDir::fromNativeSeparators(QFileInfo(path).absoluteFilePath());}
+QString absolute(const QString &path){
+    auto file=QDir::fromNativeSeparators(QFileInfo(path).absoluteFilePath());
+#ifdef Q_OS_WIN
+    // rust-analyzer serializes drive letters in lower case.
+    if(file.size()>=2&&file[1]==':')file[0]=file.at(0).toUpper();
+#endif
+    return file;
+}
 QProcessEnvironment toolEnvironment(){
     auto env=QProcessEnvironment::systemEnvironment();
     QStringList directories;
@@ -34,6 +43,8 @@ QProcessEnvironment toolEnvironment(){
     if(!rustc.isEmpty())env.insert("RUSTC",rustc);
     const auto cargo=RustTools::effectivePath("cargo");
     if(!cargo.isEmpty())env.insert("CARGO",cargo);
+    const auto rustfmt=RustTools::effectivePath("rustfmt");
+    if(!rustfmt.isEmpty())env.insert("RUSTFMT",rustfmt);
     env.insert("CARGO_TERM_COLOR","never");
     return env;
 }
@@ -121,6 +132,10 @@ RustLspClient::~RustLspClient(){
     stopProcesses();mProcess.waitForFinished(700);mProbe.waitForFinished(300);releaseJob();
 }
 int RustLspClient::version(const QString &path)const{const auto it=mDocuments.constFind(uri(path));return it==mDocuments.cend()?0:it->version;}
+QString RustLspClient::documentText(const QString &path)const{
+    const auto it=mDocuments.constFind(uri(path));
+    return it==mDocuments.cend()?QString{}:it->text;
+}
 int RustLspClient::updateDocument(const QString &path,const QString &text){
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
     if(mStopping||mNextDocumentVersion==INT_MAX)return 0;
@@ -134,15 +149,18 @@ int RustLspClient::updateDocument(const QString &path,const QString &text){
     if(total>32*1024*1024){closeDocument(path);if(!self||generation!=mGeneration)return 0;emit status(tr("Limite di memoria dei documenti Rust analizzati raggiunto."));return 0;}
     if(!mDocuments.contains(key)){
         if(mDocuments.size()>=MaxDocuments){emit status(tr("Limite di 128 documenti Rust analizzati raggiunto."));return 0;}
-        mDocuments.insert(key,{full,text,mNextDocumentVersion++,-1});mConfiguration.start();
+        // A real editor takes ownership of an already-open standard source.
+        // Its first revision is a didChange, avoiding a duplicate didOpen.
+        const int sentVersion=mOpenSysroot.remove(key)?0:-1;
+        mDocuments.insert(key,{full,text,mNextDocumentVersion++,sentVersion});mConfiguration.start();
     }else{
         auto &doc=mDocuments[key];
-        if(doc.text!=text){doc.text=text;doc.version=mNextDocumentVersion++;const auto file=doc.path;const int version=doc.version;emit diagnostics(file,version,{});}
+        if(doc.text!=text){doc.text=text;doc.edited=true;doc.version=mNextDocumentVersion++;const auto file=doc.path;const int version=doc.version;emit diagnostics(file,version,{});}
     }
     if(!self||generation!=mGeneration||!mDocuments.contains(key))return 0;
     if(!mRestart.isActive())ensureStarted();
     if(!self||generation!=mGeneration||!mDocuments.contains(key))return 0;
-    mFlush.start();return mDocuments.value(key).version;
+    mFlush.start(180);return mDocuments.value(key).version;
 }
 void RustLspClient::closeDocument(const QString &path){
     const auto key=uri(path);if(!mDocuments.contains(key))return;
@@ -157,20 +175,26 @@ void RustLspClient::closeDocument(const QString &path){
     }
 }
 void RustLspClient::savedDocument(const QString &path){
-    const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
-    flushDocuments();if(self&&generation==mGeneration&&mReady&&mDocuments.contains(uri(path)))notify("textDocument/didSave",{{"textDocument",QJsonObject{{"uri",uri(path)}}}});
+    const auto key=uri(path);
+    auto it=mDocuments.find(key);
+    if(it==mDocuments.end())return;
+    it->savedText=it->text;
+    it->savedVersion=it->version;
+    if(!mReady)return;
+    if(mProcess.bytesToWrite()>4*1024*1024){mFlush.start(50);return;}
+    flushDocument(key);
 }
 void RustLspClient::ensureStarted(){
     if(mStopping||mSuspended||mDocuments.isEmpty()||mStarting||mReady)return;
     if(mProcess.state()!=QProcess::NotRunning||mProbe.state()!=QProcess::NotRunning){if(mRecovering)mRestart.start(300);return;}
     if(mFailures>=3)return;
-    mRecovering=false;mStarting=true;mQuiescent=false;mProbeOutput.clear();mSysroot.clear();mCfg={};
+    mRecovering=false;mStarting=true;mQuiescent=false;mStatusReported=false;mOpenSysroot.clear();mProbeOutput.clear();mSysroot.clear();mCfg={};
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
     emit status(tr("rust-analyzer: avvio dell'analisi…"));
     if(!self||generation!=mGeneration||!mStarting||mDocuments.isEmpty())return;
     const auto rustc=RustTools::effectivePath("rustc");
     if(rustc.isEmpty()){startServer();return;}
-    mProbe.setProcessEnvironment(toolEnvironment());mProbeDeadline=mClock.elapsed()+5000;
+    mProbe.setProcessEnvironment(toolEnvironment());mProbeDeadline=mClock.elapsed()+45000;
     mProbe.setWorkingDirectory(QFileInfo(mDocuments.cbegin()->path).absolutePath());
     mProbe.start(rustc,{"--print","sysroot","--print","cfg"});
 }
@@ -213,7 +237,7 @@ void RustLspClient::startServer(){
     mProcess.setWorkingDirectory(QFileInfo(mDocuments.cbegin()->path).absolutePath());
     mProcess.start(tool,{});
     // FailedToStart and initialize watchdog cover startup without blocking the UI.
-    mProbeDeadline=mClock.elapsed()+10000;
+    mProbeDeadline=mClock.elapsed()+45000;
 }
 QJsonObject RustLspClient::configuration()const{
     QJsonArray projects;QSet<QString> roots;QJsonArray standalone;
@@ -263,11 +287,13 @@ void RustLspClient::initialize(){
     QJsonObject caps{{"general",QJsonObject{{"positionEncodings",QJsonArray{"utf-16"}}}},
         {"textDocument",text},{"workspace",QJsonObject{{"configuration",true},{"applyEdit",false}}},
         {"experimental",QJsonObject{{"serverStatusNotification",true}}}};
-    const auto root=QFileInfo(mDocuments.cbegin()->path).absolutePath();
+    const auto firstFile=mDocuments.cbegin()->path;
+    auto root=RustWorkspace::findRoot(firstFile);
+    if(root.isEmpty())root=QFileInfo(firstFile).absolutePath();
     mLastConfiguration=configuration();
     request("initialize",{{"processId",qint64(QCoreApplication::applicationPid())},
         {"clientInfo",QJsonObject{{"name","Red Panda Rust"},{"version",QStringLiteral(REDPANDA_CPP_VERSION)}}},
-        {"rootUri",uri(root)},{"capabilities",caps},{"initializationOptions",mLastConfiguration}},{},30000);
+        {"rootUri",uri(root)},{"capabilities",caps},{"initializationOptions",mLastConfiguration}},{},90000);
 }
 bool RustLspClient::send(QJsonObject message){
     if(mProcess.state()!=QProcess::Running||mStopping||mRecovering)return false;
@@ -278,10 +304,41 @@ bool RustLspClient::send(QJsonObject message){
     return true;
 }
 void RustLspClient::notify(const QString &method,const QJsonObject &params){send({{"method",method},{"params",params}});}
+bool RustLspClient::openSysrootSources(){
+#ifdef Q_OS_WIN
+    // Populate the standard roots in the analyzer's VFS before its initial
+    // crate graph is built. Without this, a cold Windows session can have a
+    // valid Cargo workspace but no dependency edges for core, alloc or std.
+    if(mSysroot.isEmpty())return true;
+    const QDir library(QDir(mSysroot).filePath("lib/rustlib/src/rust/library"));
+    const QStringList sources{"core/src/lib.rs","alloc/src/lib.rs","std/src/lib.rs","proc_macro/src/lib.rs","std/src/macros.rs"};
+    for(const auto &relative:sources){
+        QFile source(library.filePath(relative));
+        const auto key=uri(source.fileName());
+        if(mDocuments.contains(key)||mOpenSysroot.contains(key)||!source.open(QIODevice::ReadOnly))continue;
+        constexpr qsizetype maxBytes=256*1024;
+        const auto bytes=source.read(maxBytes+1);
+        if(source.error()!=QFile::NoError||bytes.size()>maxBytes||!source.atEnd())continue;
+        QStringDecoder decoder(QStringDecoder::Utf8,QStringConverter::Flag::Stateless);
+        QString contents=decoder.decode(bytes);
+        if(decoder.hasError())continue;
+        contents.replace("\r\n","\n").replace('\r','\n');
+        if(!send({{"method","textDocument/didOpen"},{"params",QJsonObject{{"textDocument",QJsonObject{
+                {"uri",key},{"languageId","rust"},{"version",0},{"text",contents}}}}}}))return false;
+        mOpenSysroot.insert(key);
+    }
+#endif
+    return true;
+}
 int RustLspClient::request(const QString &method,const QJsonObject &params,const QString &path,int timeout){
     if(mRequests.size()>=32||mNextId==INT_MAX)return 0;
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
     const int id=mNextId++;const auto full=path.isEmpty()?QString():absolute(path);
+    // Explicit project-wide queries can traverse the crate graph or start rustfmt.
+    // Keep interactive hover/completion deadlines short while allowing those jobs
+    // to return without being repeatedly cancelled during cold indexing.
+    if(method=="textDocument/references"||method=="textDocument/rename"||method=="workspace/symbol"||
+       method=="rust-analyzer/expandMacro")timeout=90000;
     mRequests.insert(id,{method,full,full.isEmpty()?0:version(full),mClock.elapsed()+timeout});
     if(!send({{"id",id},{"method",method},{"params",params}})){if(self)mRequests.remove(id);return 0;}return self&&generation==mGeneration?id:0;
 }
@@ -290,7 +347,8 @@ void RustLspClient::flushDocuments(){
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
     const auto keys=mDocuments.keys();QElapsedTimer budget;budget.start();
     for(const auto &key:keys){
-        if(!mDocuments.contains(key)||mDocuments.value(key).sentVersion==mDocuments.value(key).version)continue;
+        auto it=mDocuments.constFind(key);
+        if(it==mDocuments.cend()||(it->sentVersion==it->version&&it->savedVersion<0))continue;
         if(mProcess.bytesToWrite()>4*1024*1024||budget.elapsed()>5){mFlush.start(50);return;}
         if(!flushDocument(key)||!self||generation!=mGeneration)return;
     }
@@ -298,13 +356,23 @@ void RustLspClient::flushDocuments(){
 bool RustLspClient::flushDocument(const QString &key){
     if(!mReady||!mDocuments.contains(key))return false;
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
-    auto &doc=mDocuments[key];if(doc.sentVersion==doc.version)return true;
-    const int next=doc.version;const auto text=doc.text;const bool opened=doc.sentVersion>=0;
-    doc.sentVersion=next; // send() may fail; failed() resets every sentVersion.
-    if(!opened)notify("textDocument/didOpen",{{"textDocument",QJsonObject{{"uri",key},{"languageId","rust"},{"version",next},{"text",text}}}});
-    else notify("textDocument/didChange",{{"textDocument",QJsonObject{{"uri",key},{"version",next}}},
-        {"contentChanges",QJsonArray{QJsonObject{{"text",text}}}}});
-    return self&&generation==mGeneration&&mReady&&mDocuments.contains(key);
+    const auto sync=[&](int next,const QString &text){
+        auto &doc=mDocuments[key];if(doc.sentVersion==next)return true;
+        const bool opened=doc.sentVersion>=0;
+        doc.sentVersion=next; // Transport failure resets every sent version.
+        if(!opened)notify("textDocument/didOpen",{{"textDocument",QJsonObject{{"uri",key},{"languageId","rust"},{"version",next},{"text",text}}}});
+        else notify("textDocument/didChange",{{"textDocument",QJsonObject{{"uri",key},{"version",next}}},
+            {"contentChanges",QJsonArray{QJsonObject{{"text",text}}}}});
+        return self&&generation==mGeneration&&mReady&&mDocuments.contains(key);
+    };
+    const auto document=mDocuments.value(key);
+    if(document.savedVersion>=0){
+        if(!sync(document.savedVersion,document.savedText))return false;
+        if(!send({{"method","textDocument/didSave"},{"params",QJsonObject{{"textDocument",QJsonObject{{"uri",key}}}}}}))return false;
+        auto &current=mDocuments[key];
+        current.savedVersion=-1;current.savedText.clear();
+    }
+    return sync(document.version,document.text);
 }
 void RustLspClient::updateConfiguration(){
     if(!mReady||mDocuments.isEmpty())return;
@@ -313,10 +381,17 @@ void RustLspClient::updateConfiguration(){
     mQuiescent=false;
     notify("workspace/didChangeConfiguration",{{"settings",QJsonObject{{"rust-analyzer",next}}}});
 }
+bool RustLspClient::synchronizeConfiguration(){
+    if(!mReady)return false;
+    if(!mConfiguration.isActive())return true;
+    const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
+    mConfiguration.stop();updateConfiguration();
+    return self&&generation==mGeneration&&mReady;
+}
 int RustLspClient::requestAt(const QString &method,const QString &path,int line,int character,const QJsonObject &extra){
     if(!mReady||!mDocuments.contains(uri(path))||line<0||character<0)return 0;
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
-    if(!flushDocument(uri(path))||!self||generation!=mGeneration)return 0;
+    if(!synchronizeConfiguration()||!self||generation!=mGeneration||!flushDocument(uri(path))||!self||generation!=mGeneration)return 0;
     auto params=extra;params.insert("textDocument",QJsonObject{{"uri",uri(path)}});params.insert("position",QJsonObject{{"line",line},{"character",character}});
     return request(method,params,path);
 }
@@ -324,10 +399,10 @@ int RustLspClient::requestDocument(const QString &method,const QString &path,con
     const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
     if(!mReady||!flushDocument(uri(path))||!self||generation!=mGeneration)return 0;auto params=extra;params.insert("textDocument",QJsonObject{{"uri",uri(path)}});return request(method,params,path);
 }
-int RustLspClient::requestWorkspace(const QString &method,const QJsonObject &params){return mReady?request(method,params):0;}
+int RustLspClient::requestWorkspace(const QString &method,const QJsonObject &params){return synchronizeConfiguration()?request(method,params):0;}
 bool RustLspClient::synchronizeAll(){
     if(!mReady)return false;const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
-    if(mConfiguration.isActive()){mConfiguration.stop();updateConfiguration();if(!self||generation!=mGeneration)return false;}
+    if(!synchronizeConfiguration()||!self||generation!=mGeneration)return false;
     flushDocuments();if(!self||generation!=mGeneration||!mReady)return false;
     for(const auto &doc:mDocuments)if(doc.sentVersion!=doc.version)return false;return true;
 }
@@ -407,12 +482,13 @@ void RustLspClient::handleMessage(const QJsonObject &message){
         const auto &doc=mDocuments[key];
         if(doc.sentVersion!=doc.version)return;
         // Unversioned diagnostics cannot be proven current for an edited buffer.
-        if(!params.value("version").isDouble()&&doc.version>1)return;
+        if(!params.value("version").isDouble()&&doc.edited)return;
         if(params.value("version").isDouble()&&params.value("version").toInt(-1)!=doc.version)return;
         const auto file=doc.path;const int version=doc.version;const auto items=params.value("diagnostics").toArray();
         emit diagnostics(file,version,items);return;
     }
     if(method=="experimental/serverStatus"){
+        mStatusReported=true;
         const bool wasQuiescent=mQuiescent;
         mQuiescent=params.value("quiescent").toBool();
         if(mReady&&mQuiescent&&!wasQuiescent){
@@ -440,7 +516,9 @@ void RustLspClient::handleMessage(const QJsonObject &message){
         if(encoding!="utf-16"){failed(tr("rust-analyzer: codifica delle posizioni non supportata."));return;}
         if(!send({{"method","initialized"},{"params",QJsonObject{}}}))return;
         const QPointer<RustLspClient> self(this);const auto generation=mGeneration;
-        mReady=true;mStarting=false;flushDocuments();if(!self||generation!=mGeneration||!mReady)return;emit readyChanged(true);
+        mReady=true;mStarting=false;
+        if(!openSysrootSources()||!self||generation!=mGeneration||!mReady)return;
+        flushDocuments();if(!self||generation!=mGeneration||!mReady)return;emit readyChanged(true);
         if(!self||generation!=mGeneration||!mReady)return;
         emit status(tr("rust-analyzer: sessione pronta; indicizzazione in corso…"));return;
     }

@@ -8,6 +8,8 @@
 #include <memory>
 #include <QHash>
 #include <QSet>
+#include <QPointer>
+#include "sessionstore.h"
 class Editor;
 class MainWindow;
 class SessionRecovery : public QObject {
@@ -21,11 +23,23 @@ public:
 private:
     MainWindow *mWindow;
     QString mDirectory;
+    QString mRunName;
     QString mPath;
     std::unique_ptr<QLockFile> mLock;
     QTimer mTimer;
     QElapsedTimer mElapsed;
-    QFutureWatcher<QString> mWriter;
+    struct WriteResult {
+        QStringList errors;
+        QHash<QString, RecoveryDocument> written;
+    };
+    QFutureWatcher<WriteResult> mWriter;
+    bool mWriterPending = false;
+    bool mRestoring = false;
+    QStringList mScheduledSources;
+    QHash<QString, std::shared_ptr<QLockFile>> mSourceLocks;
+    QHash<QString, QPointer<Editor>> mScheduledDocuments;
+    QHash<Editor *, RecoveryDocument> mBackedUp;
+    QHash<Editor *, QString> mDocumentIds;
     QStringList mConsumed;
     QString mLastError;
     QHash<Editor *, QString> mTextCache;

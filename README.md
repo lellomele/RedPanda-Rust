@@ -50,6 +50,8 @@ Richiede CMake, Ninja, C++17 e un kit Qt 6.8+ compatibile con il compilatore C++
 tools/build-rust-windows.ps1 -QtRoot <kit-Qt> -CompilerRoot <MinGW>
 ```
 
+Per ottenere la cartella portabile e il relativo ZIP con dipendenze, licenze e impronte SHA-256, aggiungere `-PackageRoot <cartella-di-destinazione>`. La cartella e lo ZIP devono avere un nome disponibile. Per indicare l’interprete Python usare `-Python <percorso-python.exe>`.
+
 `tools/package-rust.py` completa DLL e licenze. Per eseguire i test configurare CMake con `BUILD_TESTING=ON`, compilare `all-test-targets` ed eseguire `ctest --output-on-failure`. Le prove del debugger richiedono CodeLLDB; `REDPANDA_TEST_CODELLDB` ne può indicare il percorso. `REDPANDA_UI_CHECKS=ON` abilita esclusivamente la build dedicata ai controlli grafici; i pacchetti di produzione lo disabilitano.
 
 ## Copyright

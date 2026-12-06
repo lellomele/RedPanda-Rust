@@ -107,7 +107,7 @@ private:
     QString mCurrentFolder;
     QString mIconSet;
     bool mUseCustomIconSet;
-    bool mUseCustomTheme;
+    bool mUseCustomTheme = false;
     bool mComboboxWheel;
 
     QString mDefaultOpenFolder;

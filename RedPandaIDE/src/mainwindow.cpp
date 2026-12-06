@@ -451,6 +451,10 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::onFileRenamedInFileSystemModel);
     mFileSystemModel->setReadOnly(false);
     mFileSystemModel->setIconProvider(mFileSystemModelIconProvider.get());
+#ifdef ENABLE_VCS
+    connect(mFileSystemModelIconProvider->VCSRepository(), &GitRepository::statusUpdated,
+            this, [this] { mFileSystemModel->setIconProvider(mFileSystemModelIconProvider.get()); });
+#endif
 
     mFileSystemModel->setNameFilters(pSystemConsts->defaultFileNameFilters());
     mFileSystemModel->setNameFilterDisables(true);
@@ -2962,10 +2966,10 @@ void MainWindow::prepareDebugger()
     //    mDebugger->deleteWatchVars(false);
 }
 
-void MainWindow::doAutoSave(Editor *e)
+bool MainWindow::doAutoSave(Editor *e)
 {
-    if (!e || !e->canAutoSave())
-        return;
+    if (!e || e->removing() || e->readOnly() || !e->modified() || !e->canAutoSave()) return false;
+    const QPointer<Editor> guard(e);
     QString filename = e->filename();
     try {
         QFileInfo fileInfo(filename);
@@ -2974,8 +2978,7 @@ void MainWindow::doAutoSave(Editor *e)
         QString suffix = fileInfo.suffix();
         switch(pSettings->editor().autoSaveStrategy()) {
         case assOverwrite:
-            e->save();
-            return;
+            return e->save();
         case assAppendUnixTimestamp:
             filename = parent.filePath(
                         QString("%1.%2.%3")
@@ -2993,16 +2996,18 @@ void MainWindow::doAutoSave(Editor *e)
         }
         }
         if (e->isNew()) {
-            e->saveAs();
+            return e->saveAs();
         } else {
             e->saveFile(filename);
-            e->setCanAutoSave(false);
+            if (guard) guard->setCanAutoSave(false);
+            return true;
         }
     } catch (FileError& error) {
-        QMessageBox::critical(e,
+        QMessageBox::critical(this,
                               tr("Auto Save Error"),
                               tr("Auto save \"%1\" to \"%2\" failed:%3")
-                              .arg(e->filename(), filename, error.reason()));
+                              .arg(guard ? guard->filename() : filename, filename, error.reason()));
+        return false;
     }
 }
 
@@ -3555,9 +3560,11 @@ void MainWindow::startSessionPersistence()
 bool MainWindow::saveLastOpens(bool interactive)
 {
     if(!interactive&&(!mSessionPersistenceEnabled||mOpeningFiles||isQuitting()||isClosingAll()))return true;
-    QString filename = includeTrailingPathDelimiter(pSettings->dirs().config()) + DEV_LASTOPENS_FILE;
     QJsonObject rootObj;
-    rootObj["workingFolder"]=pSettings->environment().currentFolder();
+    const auto folder = pSettings->environment().currentFolder();
+    if (folder != mSessionFallbackFolder) mUnavailableSessionFolder.clear();
+    rootObj["workingFolder"] = mUnavailableSessionFolder.isEmpty() ? folder : mUnavailableSessionFolder;
+    QSet<QString> opened;
     if (mProject) {
         rootObj["lastProject"]=mProject->filename();
     }
@@ -3565,27 +3572,8 @@ bool MainWindow::saveLastOpens(bool interactive)
     for (int i=0;i<mEditorManager->pageCount();i++) {
       Editor * editor = (*mEditorManager)[i];
       QJsonObject fileObj;
-      if (editor->isNew()) {
-          // Unsaved buffers belong to SessionRecovery, not this path journal.
-          if(!interactive)continue;
-          if (!editor->modified())
-              continue;
-          QMessageBox::StandardButton reply;
-          reply = QMessageBox::question(editor,QObject::tr("Save"),
-                                        QString(QObject::tr("Save changes to %1?")).arg(editor->filename()),
-                                        QMessageBox::Yes|QMessageBox::No|QMessageBox::Yes|QMessageBox::Cancel);
-          if (reply == QMessageBox::No) {
-              editor->setModified(false);
-              continue;
-          } else if (reply == QMessageBox::Yes) {
-              if (!editor->save(false,false)) {
-                  return false;
-              }
-          } else {
-              return false;
-          }
-      }
-
+      if (!editor || editor->isNew()) continue;
+      opened.insert(SessionStore::OpenJournal::fileKey(editor->filename()));
       fileObj["filename"] = editor->filename();
       fileObj["onLeft"] = (mEditorManager->findPageControlForEditor(editor) != mEditorManager->rightPageWidget());
       fileObj["focused"] = editor==mEditorManager->getEditor();
@@ -3599,40 +3587,27 @@ bool MainWindow::saveLastOpens(bool interactive)
       fileObj["readonly"] = editor->readOnly();
       filesArray.append(fileObj);
     }
-    rootObj["files"]=filesArray;
-    QJsonDocument doc;
-    doc.setObject(rootObj);
-    QByteArray json = doc.toJson();
-    if(!interactive&&json==mLastOpenSessionBytes)return true;
-    if(json.size()>4*1024*1024){qWarning()<<"Open-session journal exceeds 4 MiB";return interactive;}
-    QSaveFile file(filename);
-    file.setDirectWriteFallback(false);
-
-    if (!file.open(QFile::WriteOnly | QFile::Truncate)) {
-        if(!interactive){qWarning()<<"Open-session journal write failed:"<<file.errorString();return false;}
-        QMessageBox::critical(this,
-                              tr("Save last open info error"),
-                              tr("Can't open last open information file '%1' for write!")
-                              .arg(filename),
-                              QMessageBox::Ok);
+    QJsonArray unavailable;
+    for (const auto &row : mUnavailableSessionFiles) {
+        const auto key = SessionStore::OpenJournal::fileKey(row.toObject().value("filename").toString());
+        if (!opened.contains(key)) { filesArray.append(row); unavailable.append(row); }
+    }
+    mUnavailableSessionFiles = unavailable;
+    rootObj["files"] = filesArray;
+    QString error;
+    if (mOpenJournal.write(rootObj, error)) {
+        mSessionWriteError.clear();
         return true;
     }
-    if (file.write(doc.toJson())!=json.size()) {
-        if(!interactive){qWarning()<<"Open-session journal write failed:"<<file.errorString();return false;}
-        QMessageBox::critical(this,
-                              tr("Save last open info error"),
-                              tr("Can't save last open info file '%1'")
-                              .arg(filename),
-                              QMessageBox::Ok);
-        return true;
+    if (error != mSessionWriteError) {
+        mSessionWriteError = error;
+        qWarning() << "Cannot persist session:" << error;
+        statusBar()->showMessage(tr("Cannot save the list of open documents: %1").arg(error), 15000);
     }
-    if (!file.commit()) {
-        if(!interactive){qWarning()<<"Open-session journal commit failed:"<<file.errorString();return false;}
-        QMessageBox::warning(this, tr("Save last open info error"), file.errorString());
-        return true;
-    }
-    mLastOpenSessionBytes=json;
-    return true;
+    if (!interactive) return false;
+    return QMessageBox::warning(this, tr("Session could not be saved"),
+        tr("The list of open documents could not be saved. Close anyway?\n%1").arg(error),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
 }
 
 void MainWindow::loadLastOpens(bool restoreFiles)
@@ -3641,38 +3616,28 @@ void MainWindow::loadLastOpens(bool restoreFiles)
     auto action=finally([this]{
         mOpeningFiles=false;
     });
-    QString filename = includeTrailingPathDelimiter(pSettings->dirs().config()) + DEV_LASTOPENS_FILE;
-    if (!fileExists(filename))
-        return;
-    QFile file(filename);
-    if (!file.open(QFile::ReadOnly)) {
-        QMessageBox::critical(this,
-                              tr("Load last open info error"),
-                              tr("Can't load last open info file '%1'")
-                              .arg(filename),
-                              QMessageBox::Ok);
+    const auto filename = QDir(pSettings->dirs().config()).filePath(DEV_LASTOPENS_FILE);
+    QStringList notices;
+    const auto rootObj = mOpenJournal.acquire(filename, restoreFiles, notices);
+    if (!notices.isEmpty()) {
+        qWarning() << notices;
+        statusBar()->showMessage(notices.join('\n'), 20000);
+    }
+    const auto workingFolder = rootObj.value("workingFolder").toString();
+    if (!workingFolder.isEmpty()) {
+        if (QFileInfo(workingFolder).isDir()) {
+            pSettings->environment().setCurrentFolder(workingFolder);
+            QDir::setCurrent(workingFolder);
+        } else {
+            mUnavailableSessionFolder = workingFolder;
+            mSessionFallbackFolder = pSettings->environment().currentFolder();
+        }
+    }
+    if (!restoreFiles) {
+        if (pSettings->editor().autoLoadLastFiles())
+            mUnavailableSessionFiles = rootObj.value("files").toArray();
         return;
     }
-    QJsonParseError error;
-    if(file.size()>4*1024*1024){qWarning()<<"Open-session journal too large; retained";return;}
-    QJsonDocument doc=QJsonDocument::fromJson(file.readAll(),&error);
-    if (error.error != QJsonParseError::NoError) {
-        QMessageBox::critical(this,
-                              tr("Load last open info error"),
-                              tr("Can't load last open info file '%1'")
-                              .arg(filename)+" : <BR/>"
-                              +QString("%1").arg(error.errorString()),
-                              QMessageBox::Ok);
-        return;
-
-    }
-    QJsonObject rootObj = doc.object();
-    const auto workingFolder=rootObj.value("workingFolder").toString();
-    if(!workingFolder.isEmpty()&&QFileInfo(workingFolder).isDir()){
-        pSettings->environment().setCurrentFolder(workingFolder);
-        QDir::setCurrent(workingFolder);
-    }
-    if(!restoreFiles)return;
     QString projectFilename = rootObj["lastProject"].toString();
     if (!projectFilename.isEmpty()) {
         openProject(projectFilename, false);
@@ -3682,8 +3647,10 @@ void MainWindow::loadLastOpens(bool restoreFiles)
     for (int i=0;i<filesArray.count();i++) {
         QJsonObject fileObj = filesArray[i].toObject();
         QString editorFilename = fileObj["filename"].toString("");
-        if (!fileExists(editorFilename))
+        if (!fileExists(editorFilename)) {
+            mUnavailableSessionFiles.append(fileObj);
             continue;
+        }
         bool onLeft = fileObj["onLeft"].toBool();
         QSynedit::CharPos pos;
         pos.ch = fileObj["caretX"].toInt(1);
@@ -3715,7 +3682,13 @@ void MainWindow::loadLastOpens(bool restoreFiles)
         }
         if (inProject && encoding==ENCODING_PROJECT)
             encoding=mProject->options().encoding;
-        Editor * editor = mEditorManager->newEditor(editorFilename, encoding, fileType, contextFile, inProject,false,page);
+        Editor *editor = nullptr;
+        try {
+            editor = mEditorManager->newEditor(editorFilename, encoding, fileType, contextFile, inProject, false, page);
+        } catch (const BaseError &error) {
+            qWarning() << "Cannot restore document:" << editorFilename << error.reason();
+        }
+        if (!editor) { mUnavailableSessionFiles.append(fileObj); continue; }
         if (inProject && editor) {
             mProject->loadUnitLayout(editor);
         }
@@ -4066,33 +4039,27 @@ void MainWindow::onAutoSaveTimeout()
             mAutoSaveTimer.start(pSettings->editor().autoSaveInterval()*60*1000);
         });
         int updateCount = 0;
-        switch (pSettings->editor().autoSaveTarget()) {
-        case astCurrentFile: {
-            Editor *e = mEditorManager->getEditor();
-            doAutoSave(e);
-            updateCount++;
-        }
-            break;
-        case astAllOpennedFiles:
-            for (int i=0;i<mEditorManager->pageCount();i++) {
-                Editor *e = (*mEditorManager)[i];
-                doAutoSave(e);
-                updateCount++;
+        const auto target = pSettings->editor().autoSaveTarget();
+        QList<QPointer<Editor>> candidates;
+        if (target == astCurrentFile) {
+            candidates.append(mEditorManager->getEditor());
+        } else {
+            const auto rustFolder = mRustRoot.isEmpty() ? QString() : QFileInfo(mRustRoot).canonicalFilePath();
+            for (int i = 0; i < mEditorManager->pageCount(); ++i) {
+                Editor *editor = (*mEditorManager)[i];
+                if (!editor) continue;
+                if (target == astAllProjectFiles && !editor->inProject()) {
+                    if (rustFolder.isEmpty() || editor->isNew()) continue;
+                    const auto canonical = QFileInfo(editor->filename()).canonicalFilePath();
+                    if (canonical.isEmpty()) continue;
+                    const auto relative = QDir(rustFolder).relativeFilePath(canonical);
+                    if (relative == ".." || relative.startsWith("../") || QDir::isAbsolutePath(relative)) continue;
+                }
+                candidates.append(editor);
             }
-            break;
-        case astAllProjectFiles:
-            if (!mProject)
-                return;
-            for (int i=0;i<mEditorManager->pageCount();i++) {
-                Editor *e = (*mEditorManager)[i];
-                if (!e->inProject())
-                    return;
-                doAutoSave(e);
-                updateCount++;
-            }
-            //todo: auto save project files
-            break;
         }
+        for (const auto &editor : candidates)
+            if (editor && doAutoSave(editor)) ++updateCount;
         updateStatusbarMessage(tr("%1 files autosaved").arg(updateCount));
     }
 }
@@ -6064,6 +6031,28 @@ void MainWindow::closeEvent(QCloseEvent *event) {
                                   +DEV_DEBUGGER_FILE);
             }
 
+            // Confirm all dirty buffers before removing any tabs. A discard is
+            // valid only for this close attempt and the exact text the user saw.
+            QList<QPair<QPointer<Editor>, QString>> discarded;
+            QList<QPointer<Editor>> confirmed;
+            for (int i = 0; i < mEditorManager->pageCount(); ++i)
+                confirmed.append((*mEditorManager)[i]);
+            for (const auto &editor : confirmed) {
+                if (!editor || !editor->modified()) continue;
+                const auto before = editor->text();
+                const auto reply = QMessageBox::question(this, tr("Save"),
+                    tr("Save changes to %1?").arg(editor->filename()),
+                    QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+                if (reply == QMessageBox::Cancel) return;
+                if (!editor) continue;
+                if (reply == QMessageBox::No) discarded.append({editor, before});
+                else if (reply != QMessageBox::Yes || !editor->save(false, false)) return;
+            }
+            const auto mayDiscard = [&discarded](Editor *editor) {
+                for (const auto &entry : discarded)
+                    if (entry.first == editor && entry.second == editor->text()) return true;
+                return false;
+            };
             if (!mShouldRemoveAllSettings && pSettings->editor().autoLoadLastFiles()) {
                 if (!saveLastOpens()) { //canceled
                     mClosingAll=false;
@@ -6080,7 +6069,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             }
 
             mClosingAll=true;
-            if (!mEditorManager->closeAll(false)) {
+            if (!mEditorManager->closeAll(false, mayDiscard)) {
                 mClosingAll=false;
                 mQuitting = false;
                 event->ignore();
@@ -8986,6 +8975,28 @@ void MainWindow::on_btnReplace_clicked()
         }
         return expanded;
     };
+    struct FileEdits {
+        QString filename;
+        QPointer<Editor> editor;
+        bool saveToDisk = false;
+        QMap<int, QString> originals, replacements;
+    };
+    QVector<FileEdits> planned;
+    QStringList applied;
+    const auto reportFailure = [&](const QString &file, const QString &reason) {
+        QString message = file + "\n" + reason;
+        if (!applied.isEmpty())
+            message += tr("\n\nFile già modificati:\n%1").arg(applied.join('\n'));
+        QMessageBox::critical(this, tr("Replace Error"), message);
+    };
+    const auto openTemporary = [&](const QString &filename, QByteArray &encoding) {
+        auto temp = std::make_unique<Editor>(nullptr);
+        temp->setEditorSettings(&pSettings->editor());
+        temp->setCodeCompletionSettings(&pSettings->codeCompletion());
+        temp->setSyntaxer(SyntaxerManager::getSyntaxer(getFileType(filename)));
+        temp->loadFromFile(filename, ENCODING_AUTO_DETECT, encoding);
+        return temp;
+    };
     for (const auto &fileResult : results->results()) {
         QVector<PSearchResultTreeItem> selections;
         for (const auto &item : fileResult->results) {
@@ -9005,13 +9016,9 @@ void MainWindow::on_btnReplace_clicked()
         QByteArray encoding;
         const bool needSave = editor == nullptr;
         if (needSave) {
-            temporary = std::make_unique<Editor>(nullptr);
-            editor = temporary.get();
-            editor->setEditorSettings(&pSettings->editor());
-            editor->setCodeCompletionSettings(&pSettings->codeCompletion());
-            editor->setSyntaxer(SyntaxerManager::getSyntaxer(QSynedit::ProgrammingLanguage::CPP));
             try {
-                editor->loadFromFile(fileResult->filename, ENCODING_AUTO_DETECT, encoding);
+                temporary = openTemporary(fileResult->filename, encoding);
+                editor = temporary.get();
             } catch (const FileError &error) {
                 QMessageBox::critical(this, tr("Replace Error"), error.reason());
                 return;
@@ -9024,7 +9031,7 @@ void MainWindow::on_btnReplace_clicked()
         std::sort(selections.begin(), selections.end(), [](const auto &left, const auto &right) {
             return left->line != right->line ? left->line > right->line : left->start > right->start;
         });
-        QMap<int, QString> replacements;
+        QMap<int, QString> originals, replacements;
         int previousLine = -1;
         int previousStart = -1;
         int regexLine = -1;
@@ -9032,6 +9039,10 @@ void MainWindow::on_btnReplace_clicked()
         // Validate the entire file before changing it, including the result's
         // original line. Coordinates in search results are zero-based.
         for (const auto &item : selections) {
+            if (item->line < 0 || item->line >= editor->lineCount()) {
+                reportFailure(fileResult->filename, tr("Contents has changed since last search!"));
+                return;
+            }
             const QString original = editor->lineText(item->line);
             QString displayed = original;
             displayed.replace('\t', ' ');
@@ -9067,22 +9078,65 @@ void MainWindow::on_btnReplace_clicked()
                 return;
             }
             if (!replacements.contains(item->line))
+            {
                 replacements.insert(item->line, original);
+                originals.insert(item->line, original);
+            }
             replacements[item->line].replace(item->start, item->len, replacement);
             previousLine = item->line;
             previousStart = item->start;
         }
+        planned.append({fileResult->filename, needSave ? nullptr : editor, needSave,
+                        std::move(originals), std::move(replacements)});
+    }
+    for (const auto &plan : planned) {
+        QPointer<Editor> editor = plan.editor;
+        std::unique_ptr<Editor> temporary;
+        QByteArray encoding;
+        if (plan.saveToDisk && !mEditorManager->getOpenedEditor(plan.filename)) {
+            try {
+                temporary = openTemporary(plan.filename, encoding);
+                editor = temporary.get();
+            } catch (const FileError &error) {
+                reportFailure(plan.filename, error.reason());
+                return;
+            }
+        }
+        if (!editor || editor->removing() || editor->readOnly()
+                || (!plan.saveToDisk && mEditorManager->getOpenedEditor(plan.filename) != editor)) {
+            reportFailure(plan.filename, tr("The editor has changed. Repeat the search."));
+            return;
+        }
+        for (auto it = plan.originals.cbegin(); it != plan.originals.cend(); ++it) {
+            if (it.key() >= editor->lineCount() || editor->lineText(it.key()) != it.value()) {
+                reportFailure(plan.filename, tr("Contents has changed since last search!"));
+                return;
+            }
+        }
         editor->beginEditing();
         {
-            auto cleanup = finally([editor] { editor->endEditing(); });
-            editor->clearSelection();
-            for (auto it = replacements.cbegin(); it != replacements.cend(); ++it) {
+            auto cleanup = finally([editor] { if (editor) editor->endEditing(); });
+            if (editor)
+                editor->clearSelection();
+            for (auto it = plan.replacements.cbegin(); it != plan.replacements.cend(); ++it) {
+                if (!editor || editor->removing()) {
+                    reportFailure(plan.filename, tr("The editor was closed during replacement."));
+                    return;
+                }
+                if (editor->lineText(it.key()) != plan.originals.value(it.key())) {
+                    reportFailure(plan.filename, tr("Contents has changed since last search!"));
+                    return;
+                }
                 if (it.value() != editor->lineText(it.key()))
                     editor->replaceLine(it.key(), it.value());
             }
         }
-        if (needSave) {
-            QSaveFile destination(fileResult->filename);
+        if (!editor || editor->removing()) {
+            reportFailure(plan.filename, tr("The editor was closed during replacement."));
+            return;
+        }
+        if (plan.saveToDisk) {
+            QSaveFile destination(plan.filename);
             destination.setDirectWriteFallback(false);
             QByteArray savedEncoding;
             try {
@@ -9090,12 +9144,13 @@ void MainWindow::on_btnReplace_clicked()
                                    savedEncoding);
                 if (!destination.commit())
                     throw FileError(tr("Cannot save '%1': %2")
-                                        .arg(fileResult->filename, destination.errorString()));
+                                        .arg(plan.filename, destination.errorString()));
             } catch (const FileError &error) {
-                QMessageBox::critical(this, tr("Replace Error"), error.reason());
+                reportFailure(plan.filename, error.reason());
                 return;
             }
         }
+        applied.append(plan.filename);
     }
     showSearchReplacePanel(false);
     stretchMessagesPanel(false);

@@ -10,7 +10,10 @@
 #include <QSet>
 #include <climits>
 #include <cmath>
-namespace {constexpr qint64 MaxMessage=4*1024*1024;}
+namespace {
+constexpr qint64 MaxMessage=4*1024*1024;
+constexpr int StartupTimeoutMs=90000;
+}
 RustDebugSession::RustDebugSession(QObject *parent):QObject(parent),mTerminal(this){
     qRegisterMetaType<State>();mClock.start();mWatchdog.setInterval(250);mWatchdog.start();
     mParse.setSingleShot(true);mParse.setInterval(0);mForceStop.setSingleShot(true);mForceStop.setInterval(1500);
@@ -53,12 +56,13 @@ RustDebugSession::RustDebugSession(QObject *parent):QObject(parent),mTerminal(th
         for(int id:ids){
             if(!mPending.contains(id)||mPending[id].deadline>mClock.elapsed())continue;
             const auto pending=mPending.take(id);
+            if(id==mFunctionBreakpointRequest)mFunctionBreakpointRequest=0;
             emit reply(id,pending.command,{},false,tr("Richiesta debugger scaduta."));if(!self||epoch!=mSessionEpoch)return;
             if(id==mRunToRequest){clearRunTo();if(!self||epoch!=mSessionEpoch)return;emit error(tr("Esecuzione fino al cursore scaduta; il programma resta in pausa."));}
             if(!self||epoch!=mSessionEpoch)return;
             if(pending.command=="initialize"||pending.command=="launch"||pending.command=="configurationDone"||pending.configuration){terminate(tr("Configurazione del debugger scaduta."));return;}
             if(QSet<QString>{"continue","next","stepIn","stepOut","pause"}.contains(pending.command)){terminate(tr("Il debugger non ha confermato il comando; sessione interrotta per evitare uno stato incoerente."));return;}
-            if(pending.command=="setBreakpoints")emit error(tr("Aggiornamento dei breakpoint scaduto; verifica il collegamento al debugger."));
+            if(pending.command=="setBreakpoints"||pending.command=="setFunctionBreakpoints")emit error(tr("Aggiornamento dei breakpoint scaduto; verifica il collegamento al debugger."));
             if(!self||epoch!=mSessionEpoch)return;
         }
         pumpBreakpointUpdates();
@@ -106,6 +110,7 @@ bool RustDebugSession::launch(const QString &program,const QString &directory,co
     mProgram=QFileInfo(program).absoluteFilePath();mDirectory=QFileInfo(directory).absoluteFilePath();mArguments=args;mEnvironment=environment;mStopOnEntry=stopOnEntry;
     mInput.clear();mPending.clear();mExpected=-1;mAuthenticated=false;mConfigured=false;mCapabilities={};mConfigurationPending=0;mReverseTerminal=0;mThread=0;mExitCode=-1;++mGeneration;
     mRunToFile.clear();mRunToRequest=0;mConfigurationFiles.clear();mDirtyBreakpointFiles.clear();
+    mFunctionBreakpointRequest=0;mFunctionBreakpointsDirty=false;
     if(!runToFile.isEmpty()){
         if(runToLine<0||runToLine==INT_MAX||!QFileInfo(runToFile).isFile()){emit error(tr("Sorgente o riga di destinazione non validi."));return false;}
         mRunToFile=QFileInfo(runToFile).absoluteFilePath();mRunToLine=runToLine+1;mStopOnEntry=false;
@@ -122,7 +127,7 @@ bool RustDebugSession::launch(const QString &program,const QString &directory,co
     if(QFileInfo::exists(library))arguments<<"--liblldb"<<QDir::cleanPath(library);
     auto env=environment;env.insert("PATH",QFileInfo(mAdapterPath).absolutePath()+QDir::listSeparator()+env.value("PATH"));
     mAdapter.setProcessEnvironment(env);mAdapter.setWorkingDirectory(mDirectory);
-    mStartupDeadline=mClock.elapsed()+30000;setState(State::Starting);
+    mStartupDeadline=mClock.elapsed()+StartupTimeoutMs;setState(State::Starting);
     if(!self||epoch!=mSessionEpoch||mState!=State::Starting)return false;
     mAdapter.start(mAdapterPath,arguments);return self&&epoch==mSessionEpoch&&active();
 }
@@ -150,7 +155,10 @@ bool RustDebugSession::send(QJsonObject message){
 int RustDebugSession::request(const QString &command,const QJsonObject &arguments,int timeout){
     if(!active()||mState==State::Stopping||!mSocket||mPending.size()>=32)return 0;
     const QPointer<RustDebugSession> self(this);const auto epoch=mSessionEpoch;
-    const int id=mSequence;mPending.insert(id,{command,mClock.elapsed()+qBound(1,timeout,120000),mGeneration,false});
+    // Setup can wait for CodeLLDB to load Rust formatters and debug symbols. All
+    // requests sent during startup share one wall-clock deadline, including launch.
+    const auto deadline=mState==State::Starting?mStartupDeadline:mClock.elapsed()+qBound(1,timeout,120000);
+    const int id=mSequence;mPending.insert(id,{command,deadline,mGeneration,false});
     if(!send({{"type","request"},{"command",command},{"arguments",arguments}})){if(self)mPending.remove(id);return 0;}return self&&epoch==mSessionEpoch?id:0;
 }
 void RustDebugSession::cancel(int id){
@@ -241,6 +249,7 @@ void RustDebugSession::handle(const QJsonObject &message){
     if(!positiveInteger(message.value("request_seq")))return;
     const int id=message.value("request_seq").toInt();if(!mPending.contains(id))return;
     const auto pending=mPending.take(id);const bool success=message.value("success").toBool();const auto body=message.value("body").toObject();
+    if(id==mFunctionBreakpointRequest)mFunctionBreakpointRequest=0;
     const auto failureMessage=message.value("message").toString();
     if(pending.command=="initialize"){
         if(!success){terminate(tr("Inizializzazione CodeLLDB fallita: %1").arg(failureMessage));return;}
@@ -301,7 +310,8 @@ void RustDebugSession::configure(){
     if(mCapabilities.value("supportsFunctionBreakpoints").toBool()){
         const int id=request("setFunctionBreakpoints",{{"breakpoints",mFunctionBreakpoints}});
         if(!self||epoch!=mSessionEpoch)return;
-        if(id&&mPending.contains(id)){mPending[id].configuration=true;++mConfigurationPending;}
+        if(id&&mPending.contains(id)){mFunctionBreakpointRequest=id;mPending[id].configuration=true;++mConfigurationPending;}
+        else{terminate(tr("Impossibile configurare i breakpoint sulle funzioni."));return;}
     }
     pumpConfiguration();
 }
@@ -324,6 +334,12 @@ void RustDebugSession::setBreakpoints(const QString &file,const QJsonArray &valu
 void RustDebugSession::pumpBreakpointUpdates(){
     const QPointer<RustDebugSession> self(this);const auto epoch=mSessionEpoch;
     if(!mConfigured||(mState!=State::Running&&mState!=State::Stopped))return;
+    if(mFunctionBreakpointsDirty&&!mFunctionBreakpointRequest&&mPending.size()<24){
+        const auto id=request("setFunctionBreakpoints",{{"breakpoints",mFunctionBreakpoints}});
+        if(!self||epoch!=mSessionEpoch||!id)return;
+        mFunctionBreakpointRequest=id;
+        mFunctionBreakpointsDirty=false;
+    }
     while(!mDirtyBreakpointFiles.isEmpty()&&mPending.size()<24){
         const auto file=*mDirtyBreakpointFiles.begin();
         if(!request("setBreakpoints",{{"source",QJsonObject{{"path",file}}},{"breakpoints",effectiveBreakpoints(file)}}))return;
@@ -332,8 +348,10 @@ void RustDebugSession::pumpBreakpointUpdates(){
 }
 void RustDebugSession::setFunctionBreakpoints(const QJsonArray &values){
     mFunctionBreakpoints=values;
-    if(active()&&mConfigured&&mState!=State::Stopping&&mCapabilities.value("supportsFunctionBreakpoints").toBool())
-        request("setFunctionBreakpoints",{{"breakpoints",values}});
+    if(active()&&mConfigured&&mState!=State::Stopping&&mCapabilities.value("supportsFunctionBreakpoints").toBool()){
+        mFunctionBreakpointsDirty=true;
+        pumpBreakpointUpdates();
+    }
 }
 void RustDebugSession::command(const QString &command){
     const QPointer<RustDebugSession> self(this);const auto epoch=mSessionEpoch;
